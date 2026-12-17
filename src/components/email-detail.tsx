@@ -52,6 +52,7 @@ import {
 import { outreachLanguageLabel } from '@/lib/outreach-languages';
 import {
   fetchFeishuRecordsCached,
+  mailCreatorFields,
   invalidateFeishuRecordsCache,
   type CachedFeishuRecord as FeishuRecord,
 } from '@/lib/feishu-record-cache';
@@ -75,6 +76,7 @@ import {
 import { useRecordAssistant } from './record-assistant-provider';
 import { useEmailGenerationTasks } from './email-generation-task-provider';
 import { GmailReplyTargetBar } from './gmail-reply-target-bar';
+import { MailReminderButton } from './mail-reminder';
 import {
   getGmailTranslationScopeKey,
   getLegacyGmailTranslationScopeKey,
@@ -711,7 +713,7 @@ export function EmailDetail({
       setCreatorProfileError('');
 
       try {
-        const records = await fetchFeishuRecordsCached(activeFeishuUrl);
+        const records = await fetchFeishuRecordsCached(activeFeishuUrl, { fieldNames: mailCreatorFields(mapping) });
         const matches = records
           .map((record) => {
             const emailValue = stringifyFeishuValue(record.fields[activeEmailField]);
@@ -1443,6 +1445,7 @@ export function EmailDetail({
           </div>
         </div>
         {!mobile && <div className="flex items-center gap-1">
+          <MailReminderButton thread={thread} mailAccount={mailAccount} ownEmail={ownEmail} contactName={creatorProfile?.channelName} disabled={replyActionsUnavailable} />
           <Button variant="ghost" size="icon" className="h-9 w-9 rounded-lg hover:bg-white/70">
             <MoreHorizontal className="w-4 h-4" />
           </Button>
@@ -1755,6 +1758,7 @@ export function EmailDetail({
                           <PopoverTrigger asChild><Button variant="ghost" size="icon" className="mobile-message-more" aria-label={`邮件详情与操作：${sender.name}`} onClick={(event) => event.stopPropagation()}><MoreHorizontal className="h-4 w-4" /></Button></PopoverTrigger>
                           <PopoverContent align="end" className="mobile-message-menu flex w-80 flex-col gap-2 text-xs [overflow-wrap:anywhere]" onClick={(event) => event.stopPropagation()}>
                             <p className="text-sm font-semibold">邮件详情与操作</p>
+                            <MailReminderButton thread={thread} mailAccount={mailAccount} ownEmail={ownEmail} contactName={creatorProfile?.channelName} menu disabled={replyActionsUnavailable} />
                             <p className="text-muted-foreground">{message.subject || thread.subject}</p>
                             <p className="text-muted-foreground">{formatDate(message.date)}</p>
                             <details className="mobile-mail-addresses rounded-lg border bg-muted/25 px-3 py-2">

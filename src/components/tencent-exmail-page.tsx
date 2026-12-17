@@ -48,6 +48,7 @@ import {
   scopedLocalStorageKey,
 } from '@/lib/account-cache-scope';
 import { EmailDetail } from '@/components/email-detail';
+import { assertMailReminderThreadIdentity } from '@/lib/mail-reminders';
 import { GmailSignatureSettings } from '@/components/gmail-signature-settings';
 import { MailAccountSwitcher } from '@/components/mail-account-switcher';
 import { NewEmailComposer } from '@/components/new-email-composer';
@@ -181,6 +182,8 @@ export type TencentExmailOpenRequest = {
   folderRef: string;
   providerMessageRef: string;
   rfcMessageId?: string;
+  /** Only mail follow-up reminders require this extra identity check. */
+  expectedRfcMessageId?: string;
   taskId?: string;
   composerMode?: 'ai' | 'template';
   retryRequested?: boolean;
@@ -645,6 +648,7 @@ export function TencentExmailPage({
     })
       .then((detailedThread) => {
         if (controller.signal.aborted || detailRunIdRef.current !== runId) return;
+        if (openMessageRequest.expectedRfcMessageId) assertMailReminderThreadIdentity(detailedThread, openMessageRequest.expectedRfcMessageId);
         const editableDraft = getEditableMailDraft(
           detailedThread,
           'tencent_exmail',

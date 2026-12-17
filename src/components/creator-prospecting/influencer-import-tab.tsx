@@ -1,6 +1,7 @@
 'use client';
 
-import { useMemo, useState } from 'react';
+import { Fragment, useMemo, useState } from 'react';
+import { useProspectWindow } from './use-prospect-window';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -314,9 +315,10 @@ export function InfluencerImportTab({
   const prospects = useMemo(() => showHistory ? [...pendingProspects, ...historyProspects] : pendingProspects,
     [showHistory, pendingProspects, historyProspects]);
   const [query, setQuery] = useState('');
+  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
   const selected = useMemo(
-    () => prospects.filter((item) => selectedIds.includes(item.id) && !['checking', 'writing'].includes(item.feishuWriteTask?.status || '')),
-    [prospects, selectedIds],
+    () => prospects.filter((item) => selectedSet.has(item.id) && !['checking', 'writing'].includes(item.feishuWriteTask?.status || '')),
+    [prospects, selectedSet],
   );
   const visibleProspects = useMemo(() => {
     const normalized = query.trim().toLowerCase();
@@ -329,10 +331,11 @@ export function InfluencerImportTab({
       item.inputUrl,
     ].some((value) => String(value || '').toLowerCase().includes(normalized)));
   }, [prospects, query]);
+  const { viewport, items, tail, setFocusedId, enabled } = useProspectWindow(visibleProspects, query);
   const allVisibleSelected = visibleProspects.length > 0
-    && visibleProspects.every((item) => selectedIds.includes(item.id));
+    && visibleProspects.every((item) => selectedSet.has(item.id));
   const allProspectsSelected = prospects.length > 0
-    && prospects.every((item) => selectedIds.includes(item.id));
+    && prospects.every((item) => selectedSet.has(item.id));
   const canCheck = selected.some((item) => item.workflowStatus === 'resolved');
   const canCreate = selected.some(canCreateFeishuRecord);
   const canAddResource = selected.some((item) => (
@@ -432,7 +435,7 @@ export function InfluencerImportTab({
                   {allProspectsSelected ? `确认删除全部 ${selected.length} 条线索？` : `确认删除所选 ${selected.length} 条线索？`}
                 </AlertDialogTitle>
                 <AlertDialogDescription className="space-y-2">
-                  <span className="block">这些记录将从红人开发台的导入队列中移除，且无法在页面内撤销。</span>
+                  <span className="block">将从开发台和云端移除这些线索，24 小时内可在本机撤销。</span>
                   <span className="block font-medium text-foreground">已经创建的飞书红人资源库或开发记录不会被删除。</span>
                 </AlertDialogDescription>
               </AlertDialogHeader>
@@ -469,8 +472,8 @@ export function InfluencerImportTab({
         历史开发记录（{historyProspects.length}）
       </label>
 
-      <div className="min-h-0 flex-1 overflow-auto rounded-lg border border-border/70 bg-white/70">
-        <Table className="min-w-[1180px]">
+      <div ref={viewport} className="min-h-0 flex-1 overflow-auto rounded-lg border border-border/70 bg-white/70 [overflow-anchor:none] [&>[data-slot=table-container]]:overflow-visible">
+        <Table className="min-w-[1180px]" aria-rowcount={visibleProspects.length + 1}>
           <TableHeader className="sticky top-0 z-10 bg-slate-50/95 backdrop-blur">
             <TableRow>
               <TableHead className="w-10">
@@ -492,7 +495,7 @@ export function InfluencerImportTab({
             </TableRow>
           </TableHeader>
           <TableBody>
-            {visibleProspects.map((prospect) => {
+            {items.map(({ prospect, index, gap }) => {
               const workflow = WORKFLOW_META[prospect.workflowStatus];
               const resourceStatus = RESOURCE_STATUS_META[prospect.resourceStatus];
               const developmentStatus = DEVELOPMENT_STATUS_META[prospect.developmentStatus];
@@ -507,10 +510,14 @@ export function InfluencerImportTab({
               const showEmailSelector = prospect.emailSelectionRequired
                 || hasProspectEmailAlternatives(prospect);
               return (
-                <TableRow key={prospect.id} className="align-middle">
+                <Fragment key={prospect.id}>
+                {gap > 0 && <tr aria-hidden="true"><td colSpan={10} style={{ height: gap, padding: 0 }} /></tr>}
+                <TableRow data-row-index={index} aria-rowindex={index + 2} className="align-middle"
+                  onFocusCapture={enabled ? () => setFocusedId(prospect.id) : undefined}
+                  onBlurCapture={enabled ? () => setFocusedId(undefined) : undefined}>
                   <TableCell>
                     <Checkbox
-                      checked={selectedIds.includes(prospect.id)}
+                      checked={selectedSet.has(prospect.id)}
                       onCheckedChange={(checked) => onToggleSelected(prospect.id, Boolean(checked))}
                       aria-label={`选择 ${prospect.title || prospect.inputUrl}`}
                     />
@@ -676,6 +683,7 @@ export function InfluencerImportTab({
                         variant="ghost"
                         size="icon"
                         title="移除线索"
+                        disabled={deletingProspects || ['checking', 'writing'].includes(prospect.feishuWriteTask?.status || '')}
                         aria-label={`移除 ${prospect.title || prospect.inputUrl}`}
                         onClick={() => onRemove(prospect.id)}
                         className="text-muted-foreground hover:text-destructive"
@@ -685,8 +693,10 @@ export function InfluencerImportTab({
                     </div>
                   </TableCell>
                 </TableRow>
+                </Fragment>
               );
             })}
+            {tail > 0 && <tr aria-hidden="true"><td colSpan={10} style={{ height: tail, padding: 0 }} /></tr>}
             {visibleProspects.length === 0 && (
               <TableRow className="hover:bg-transparent">
                 <TableCell colSpan={10} className="h-44 text-center">

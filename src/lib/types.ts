@@ -25,6 +25,7 @@ export interface TodoItem {
   tags: string[];
   createdAt: string;
   completedAt?: string;
+  mailReminder?: import('./mail-reminders').MailReminderSource;
   projectReminder?: {
     projectId: string;
     sourceUrl: string;

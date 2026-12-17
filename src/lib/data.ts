@@ -30,6 +30,8 @@ import type { RecordAssistantSettings } from './record-assistant';
 import type { EmailSignatureScope } from './email-content';
 import { getSupabaseBrowserClient } from './supabase/client';
 import { formatLocalDateKey, parseLocalDateKey } from './local-date';
+import { assertMailReminderCanRestore, saveMailReminderInTodos, type MailReminderDraft } from './mail-reminders';
+import { toast } from 'sonner';
 import { BUILT_IN_AI_REPLY_TEMPLATES, mergeBuiltInAIReplyTemplates } from './ai-reply-templates';
 import { useUserDataStore } from '@/components/user-data-provider';
 import { USER_DATA_KEYS, type UserDataKey } from '@/lib/account-data-keys';
@@ -775,22 +777,32 @@ export function useTodos() {
 
   const deleteTodo = useCallback(
     (id: string) => {
-      updateCloudTodos((current) => current.filter((todo) => todo.id !== id));
+      const removed = todos.find(item => item.id === id);
+      if (!removed) return;
+      updateCloudTodos(current => current.filter(item => item.id !== id));
+      toast.success('已移除待办', { duration: 10000, action: { label: '撤销', onClick: () => {
+        updateCloudTodos(current => current.some(item => item.id === id) ? current : [...current, removed]);
+      } } });
     },
-    [updateCloudTodos],
+    [todos, updateCloudTodos],
   );
 
   const toggleTodo = useCallback(
     (id: string) => {
-      updateCloudTodos((current) => current.map((todo) => {
-        if (todo.id !== id) return todo;
-        const status = todo.status === 'completed' ? 'pending' : 'completed';
-        return {
-          ...todo,
-          status,
-          completedAt: status === 'completed' ? new Date().toISOString() : undefined,
-        };
-      }));
+      try {
+        updateCloudTodos((current) => current.map((todo) => {
+          if (todo.id !== id) return todo;
+          assertMailReminderCanRestore(current, todo);
+          const status = todo.status === 'completed' ? 'pending' : 'completed';
+          return {
+            ...todo,
+            status,
+            completedAt: status === 'completed' ? new Date().toISOString() : undefined,
+          };
+        }));
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : '提醒恢复失败，请重试。');
+      }
     },
     [updateCloudTodos],
   );
@@ -801,6 +813,12 @@ export function useTodos() {
     },
     [updateTodo],
   );
+
+  const saveMailReminder = useCallback((draft: MailReminderDraft, editingId?: string) => {
+    const id = generateId();
+    const now = new Date().toISOString();
+    updateCloudTodos(current => saveMailReminderInTodos(current, draft, id, now, editingId));
+  }, [updateCloudTodos]);
 
   const today = formatLocalDateKey();
   const todayTodos = todos.filter((todo) => todo.status !== 'completed' && (!todo.dueDate || todo.dueDate === today));
@@ -816,37 +834,39 @@ export function useTodos() {
     deleteTodo,
     toggleTodo,
     completeTodo,
+    saveMailReminder,
   };
 }
 
 export function useCalendarEvents() {
-  const { value: events, save: saveCloudEvents, loading } = useCloudUserData<CalendarEvent[]>(USER_DATA_KEYS.CALENDAR_EVENTS, []);
-
-  const saveEvents = useCallback((newData: CalendarEvent[]) => {
-    saveCloudEvents(newData);
-  }, [saveCloudEvents]);
+  const { value: events, update: updateEvents, loading } = useCloudUserData<CalendarEvent[]>(USER_DATA_KEYS.CALENDAR_EVENTS, []);
 
   const addEvent = useCallback(
     (event: Omit<CalendarEvent, 'id'>) => {
       const newEvent: CalendarEvent = { ...event, id: generateId() };
-      saveEvents([...events, newEvent]);
+      updateEvents(current => [...current, newEvent]);
       return newEvent;
     },
-    [events, saveEvents],
+    [updateEvents],
   );
 
   const updateEvent = useCallback(
     (id: string, updates: Partial<CalendarEvent>) => {
-      saveEvents(events.map((event) => (event.id === id ? { ...event, ...updates } : event)));
+      updateEvents(current => current.map(event => event.id === id ? { ...event, ...updates } : event));
     },
-    [events, saveEvents],
+    [updateEvents],
   );
 
   const deleteEvent = useCallback(
     (id: string) => {
-      saveEvents(events.filter((event) => event.id !== id));
+      const removed = events.find(item => item.id === id);
+      if (!removed) return;
+      updateEvents(current => current.filter(event => event.id !== id));
+      toast.success('已移除日程', { duration: 10000, action: { label: '撤销', onClick: () => {
+        updateEvents(current => current.some(item => item.id === id) ? current : [...current, removed]);
+      } } });
     },
-    [events, saveEvents],
+    [events, updateEvents],
   );
 
   const getEventsByDate = useCallback((date: string) => events.filter((event) => event.date === date), [events]);

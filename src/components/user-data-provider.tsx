@@ -12,7 +12,8 @@ import {
 import { toast } from 'sonner';
 import { LoaderCircle } from 'lucide-react';
 import { useAuth } from '@/components/auth-provider';
-import { USER_DATA_KEYS, type UserDataKey } from '@/lib/account-data-keys';
+import { ACCOUNT_SECTIONS, USER_DATA_KEYS, VERSIONED_COLLECTIONS, type DeferredSection, type UserDataKey } from '@/lib/account-data-keys';
+import { CollectionSync, type SyncConflict } from '@/lib/collection-sync';
 import { scopedLocalStorageKey } from '@/lib/account-cache-scope';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
@@ -41,6 +42,7 @@ const LEGACY_STORAGE_KEYS = [
 ] as const;
 
 type UserDataContextValue = {
+  loadSection: (section: DeferredSection) => Promise<void>;
   data: Record<string, unknown>;
   loading: boolean;
   error: string;
@@ -50,64 +52,7 @@ type UserDataContextValue = {
 
 const UserDataContext = createContext<UserDataContextValue | null>(null);
 
-const TODO_OUTBOX_PREFIX = 'influencer-board-todo-cloud-outbox-v1';
 const SAVE_RETRY_DELAYS_MS = [0, 600, 1800] as const;
-
-type PendingTodoWrite = {
-  id: string;
-  queuedAt: string;
-  data: unknown;
-};
-
-function todoOutboxKey(userId: string) {
-  return `${TODO_OUTBOX_PREFIX}:${userId}`;
-}
-
-function readPendingTodoWrite(userId: string): PendingTodoWrite | null {
-  if (typeof window === 'undefined') return null;
-  try {
-    const parsed = JSON.parse(window.localStorage.getItem(todoOutboxKey(userId)) || 'null') as Partial<PendingTodoWrite> | null;
-    if (!parsed || typeof parsed.id !== 'string' || typeof parsed.queuedAt !== 'string' || !Array.isArray(parsed.data)) {
-      return null;
-    }
-    return { id: parsed.id, queuedAt: parsed.queuedAt, data: parsed.data };
-  } catch {
-    return null;
-  }
-}
-
-function writePendingTodoWrite(userId: string, data: unknown): PendingTodoWrite | null {
-  if (typeof window === 'undefined') return null;
-  const pending = {
-    id: typeof crypto !== 'undefined' && 'randomUUID' in crypto
-      ? crypto.randomUUID()
-      : `${Date.now()}-${Math.random().toString(36).slice(2)}`,
-    queuedAt: new Date().toISOString(),
-    data,
-  } satisfies PendingTodoWrite;
-  try {
-    window.localStorage.setItem(todoOutboxKey(userId), JSON.stringify(pending));
-    return pending;
-  } catch {
-    return null;
-  }
-}
-
-function clearPendingTodoWrite(userId: string, pendingId?: string) {
-  if (typeof window === 'undefined') return;
-  if (pendingId) {
-    const current = readPendingTodoWrite(userId);
-    if (current?.id !== pendingId) return;
-  }
-  window.localStorage.removeItem(todoOutboxKey(userId));
-}
-
-function isPendingWriteNewer(pending: PendingTodoWrite, cloudUpdatedAt?: unknown) {
-  if (typeof cloudUpdatedAt !== 'string') return true;
-  const pendingTime = Date.parse(pending.queuedAt);
-  const cloudTime = Date.parse(cloudUpdatedAt);
-  return Number.isNaN(pendingTime) || Number.isNaN(cloudTime) || pendingTime > cloudTime;
-}
 
 function waitForRetry(delayMs: number) {
   if (!delayMs) return Promise.resolve();
@@ -183,6 +128,9 @@ export function UserDataProvider({ children }: { children: React.ReactNode }) {
   const writeQueues = useRef(new Map<string, Promise<void>>());
   const reportedErrors = useRef(new Set<string>());
   const currentAccountId = useRef<string | null>(accountUserId || null);
+  const collections = useRef<CollectionSync | null>(null);
+  const sectionRequests = useRef(new Map<DeferredSection, Promise<void>>());
+  const [syncWarning, setSyncWarning] = useState<{ message: string; conflict?: SyncConflict } | null>(null);
 
   const replaceData = useCallback((next: Record<string, unknown>) => {
     // Child mount effects may save immediately after hydration. Keep their
@@ -204,7 +152,8 @@ export function UserDataProvider({ children }: { children: React.ReactNode }) {
             return fetch('/api/user-data', {
               method: 'PUT',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ key, data: value }),
+              body: JSON.stringify({ key, data: value, ownerId }),
+              signal: AbortSignal.timeout(20000),
             });
           },
         );
@@ -223,7 +172,6 @@ export function UserDataProvider({ children }: { children: React.ReactNode }) {
     ownerId: string,
     key: UserDataKey,
     value: unknown,
-    pendingTodoId?: string,
   ) => {
     const previous = writeQueues.current.get(key) || Promise.resolve();
     const next = previous
@@ -232,17 +180,12 @@ export function UserDataProvider({ children }: { children: React.ReactNode }) {
         if (currentAccountId.current !== ownerId) return;
         await writeCloudValue(ownerId, key, value);
         if (currentAccountId.current !== ownerId) return;
-        if (key === 'todos') clearPendingTodoWrite(ownerId, pendingTodoId);
         reportedErrors.current.delete(key);
       })
       .catch((saveError) => {
         if (currentAccountId.current !== ownerId) return;
         if (reportedErrors.current.has(key)) return;
         reportedErrors.current.add(key);
-        if (key === USER_DATA_KEYS.TODOS) {
-          toast.error('任务暂未同步云端，系统会在网络恢复后自动重试。');
-          return;
-        }
         if (key === USER_DATA_KEYS.EMAIL_GENERATION_TASKS) {
           toast.warning('邮件生成记录暂未同步云端，当前内容仍保留在页面中，请确认同步恢复后再关闭。');
           return;
@@ -261,6 +204,8 @@ export function UserDataProvider({ children }: { children: React.ReactNode }) {
   }, [accountUserId]);
 
   useEffect(() => {
+    setSyncWarning(null);
+    sectionRequests.current = new Map();
     if (!accountUserId || accountStatus !== 'active' || accountMustChangePassword) {
       writeQueues.current.clear();
       replaceData({});
@@ -271,6 +216,31 @@ export function UserDataProvider({ children }: { children: React.ReactNode }) {
     }
 
     let active = true;
+    const sync = new CollectionSync(accountUserId, {
+      write: async (key, snapshot) => {
+        const response = await runSafeRequestWithSessionRecovery(ensureSession, () => {
+          if (!active || currentAccountId.current !== accountUserId) throw new Error('账号已切换。');
+          return fetch('/api/user-data', {
+            method: 'PUT', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ key, data: snapshot.data, baseUpdatedAt: snapshot.updatedAt, ownerId: accountUserId }),
+            signal: AbortSignal.timeout(20000),
+          });
+        });
+        const result = await response.json();
+        if (response.status === 409 && 'data' in result) {
+          return { conflict: true, data: result.data, updatedAt: result.updatedAt };
+        }
+        if (!response.ok || !result.success || !result.updatedAt) throw new Error('暂时无法同步。');
+        return { conflict: false, updatedAt: result.updatedAt };
+      },
+      publish: (key, value) => {
+        if (active) replaceData({ ...dataRef.current, [key]: value });
+      },
+      status: (message, conflict) => {
+        if (active) setSyncWarning(message ? { message, conflict } : null);
+      },
+    });
+    collections.current = sync;
     const load = async () => {
       setLoading(true);
       setError('');
@@ -278,8 +248,13 @@ export function UserDataProvider({ children }: { children: React.ReactNode }) {
       setDataOwnerId(null);
       try {
         if (accountIsAdmin) {
-          copyLegacyScopedCaches(accountUserId);
-          const legacy = readLegacySnapshot();
+          try { copyLegacyScopedCaches(accountUserId); } catch {
+            setSyncWarning({ message: '本机缓存复制失败，旧数据已保留，请检查存储空间。' });
+          }
+          let legacy: Record<string, string> = {};
+          try { legacy = readLegacySnapshot(); } catch {
+            setSyncWarning({ message: '无法读取旧版缓存，请检查浏览器存储权限。' });
+          }
           if (Object.keys(legacy).length) {
             const migrationResponse = await fetch('/api/account/migrate-legacy', {
               method: 'POST',
@@ -298,24 +273,17 @@ export function UserDataProvider({ children }: { children: React.ReactNode }) {
 
         const response = await runSafeRequestWithSessionRecovery(
           ensureSession,
-          () => fetch('/api/user-data', { cache: 'no-store' }),
+          () => fetch('/api/user-data?section=startup', { cache: 'no-store', signal: AbortSignal.timeout(20000) }),
         );
         const result = await response.json();
         if (!response.ok || !result.success) throw new Error(result.error || '账号数据读取失败。');
+        if (result.ownerId && result.ownerId !== accountUserId) throw new Error('账号已切换，请刷新工作台。');
         if (active) {
-          const cloudData = result.data || {};
-          const pendingTodo = readPendingTodoWrite(accountUserId);
-          const cloudTodoUpdatedAt = result.meta?.updatedAtByKey?.todos;
-          const shouldRestorePendingTodo = pendingTodo && isPendingWriteNewer(pendingTodo, cloudTodoUpdatedAt);
-          const nextData = shouldRestorePendingTodo
-            ? { ...cloudData, todos: pendingTodo.data }
-            : cloudData;
-          if (pendingTodo && !shouldRestorePendingTodo) clearPendingTodoWrite(accountUserId, pendingTodo.id);
+          const nextData = await sync.load(result.data || {}, result.meta?.updatedAtByKey || {});
+          if (!active) return;
           replaceData(nextData);
           setDataOwnerId(accountUserId);
-          if (shouldRestorePendingTodo) {
-            void enqueueWrite(accountUserId, 'todos', pendingTodo.data, pendingTodo.id);
-          }
+          void sync.retry();
         }
       } catch (loadError) {
         if (active) {
@@ -329,43 +297,68 @@ export function UserDataProvider({ children }: { children: React.ReactNode }) {
       }
     };
     void load();
-    return () => { active = false; };
-  }, [accountIsAdmin, accountMustChangePassword, accountStatus, accountUserId, enqueueWrite, ensureSession, replaceData]);
+    const retry = () => { if (document.visibilityState === 'visible') void sync.retry(); };
+    const leave = (event: BeforeUnloadEvent) => {
+      if (sync.hasUnsaved) { event.preventDefault(); event.returnValue = ''; }
+    };
+    window.addEventListener('online', sync.retry);
+    window.addEventListener('beforeunload', leave);
+    document.addEventListener('visibilitychange', retry);
+    return () => {
+      active = false;
+      sync.stop();
+      window.removeEventListener('online', sync.retry);
+      window.removeEventListener('beforeunload', leave);
+      document.removeEventListener('visibilitychange', retry);
+      if (collections.current === sync) collections.current = null;
+    };
+  }, [accountIsAdmin, accountMustChangePassword, accountStatus, accountUserId, ensureSession, replaceData]);
+
+  const loadSection = useCallback((section: DeferredSection) => {
+    const requests = sectionRequests.current;
+    const existing = requests.get(section);
+    if (existing) return existing;
+    const valid = () => accountUserId && currentAccountId.current === accountUserId && requests === sectionRequests.current;
+    const request = runSafeRequestWithSessionRecovery(ensureSession, () => {
+      if (!valid()) throw new Error('账号已切换。');
+      return fetch('/api/user-data?section=' + section, { cache: 'no-store', signal: AbortSignal.timeout(20000) });
+    }).then(async response => {
+      const result = await response.json();
+      if (!response.ok || !result.success || !result.data) throw new Error('模块数据暂时无法读取。');
+      if (!valid() || (result.ownerId && result.ownerId !== accountUserId)) throw new Error('账号已切换。');
+      const next = { ...dataRef.current };
+      for (const key of ACCOUNT_SECTIONS[section]) {
+        if (Object.hasOwn(result.data, key) && !Object.hasOwn(next, key)) next[key] = result.data[key];
+      }
+      replaceData(next);
+    }).catch(error => {
+      requests.delete(section);
+      throw error;
+    });
+    requests.set(section, request);
+    return request;
+  }, [accountUserId, ensureSession, replaceData]);
 
   const save = useCallback((key: UserDataKey, value: unknown) => {
     const ownerId = accountUserId;
-    if (!ownerId) return;
+    if (!ownerId || currentAccountId.current !== ownerId) return;
+    if (VERSIONED_COLLECTIONS.has(key)) {
+      if (!collections.current) throw new Error('账号数据尚未加载，请稍后再试。');
+      collections.current.add(key, dataRef.current[key], value);
+    } else {
+      void enqueueWrite(ownerId, key, value);
+    }
     replaceData({ ...dataRef.current, [key]: value });
-    const pendingTodo = key === 'todos' ? writePendingTodoWrite(ownerId, value) : null;
-    void enqueueWrite(ownerId, key, value, pendingTodo?.id);
   }, [accountUserId, enqueueWrite, replaceData]);
 
-  useEffect(() => {
-    if (!accountUserId || accountStatus !== 'active' || accountMustChangePassword) return;
-    const retryPendingTodo = () => {
-      const pending = readPendingTodoWrite(accountUserId);
-      if (!pending || writeQueues.current.has('todos')) return;
-      replaceData({ ...dataRef.current, todos: pending.data });
-      void enqueueWrite(accountUserId, 'todos', pending.data, pending.id);
-    };
-    const handleVisibilityChange = () => {
-      if (document.visibilityState === 'visible') retryPendingTodo();
-    };
-    window.addEventListener('online', retryPendingTodo);
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-    return () => {
-      window.removeEventListener('online', retryPendingTodo);
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
-    };
-  }, [accountMustChangePassword, accountStatus, accountUserId, enqueueWrite, replaceData]);
 
   const update = useCallback((key: UserDataKey, updater: (current: unknown) => unknown) => {
     save(key, updater(dataRef.current[key]));
   }, [save]);
 
   const value = useMemo<UserDataContextValue>(
-    () => ({ data, loading, error, save, update }),
-    [data, error, loading, save, update],
+    () => ({ data, loading, error, save, update, loadSection }),
+    [data, error, loading, save, update, loadSection],
   );
   if (
     account?.status === 'active'
@@ -393,11 +386,57 @@ export function UserDataProvider({ children }: { children: React.ReactNode }) {
       </div>
     );
   }
-  return <UserDataContext.Provider value={value}>{children}</UserDataContext.Provider>;
+  const conflict = syncWarning?.conflict;
+  return <UserDataContext.Provider value={value}>
+    {children}
+    {syncWarning && (
+      <div role="alert" className="fixed left-1/2 top-3 z-[150] flex w-max max-w-[96vw] -translate-x-1/2 flex-wrap items-center gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-950 shadow-sm">
+        <span>{syncWarning.message}</span>
+        {conflict ? <>
+          <div className="grid max-w-sm gap-1 break-all text-xs">
+            <span>本机 · {describeChange(conflict.change.after)}</span>
+            <span>云端 · {describeChange(conflict.remote)}</span>
+          </div>
+          <Button size="sm" variant="outline" onClick={() => void collections.current?.resolve(conflict, false)}>使用云端</Button>
+          <Button size="sm" variant="outline" onClick={() => void collections.current?.resolve(conflict, true)}>使用本机</Button>
+        </> : collections.current?.hasPending
+          ? <Button size="sm" variant="outline" onClick={() => void collections.current?.retry()}>重试</Button>
+          : <Button size="sm" variant="outline" onClick={() => window.location.reload()}>重新加载</Button>}
+      </div>
+    )}
+  </UserDataContext.Provider>;
+}
+
+function describeChange(item?: Record<string, unknown>) {
+  if (!item) return '已移除';
+  const priority = ({ high: '高优先级', medium: '中优先级', low: '低优先级' } as Record<string, string>)[String(item.priority)];
+  const status = item.completedAt || item.status === 'completed' ? '已完成' : item.status === 'skipped' ? '已跳过' : '待处理';
+  return [item.title || item.channelName || item.contactEmail || item.subject, item.date || item.dueDate,
+    item.dueTime || item.startTime, item.mailAddress, priority, status, item.description || item.note].filter(Boolean).join(' · ').slice(0, 240);
 }
 
 export function useUserDataStore() {
   const value = useContext(UserDataContext);
   if (!value) throw new Error('useUserDataStore 必须在 UserDataProvider 中使用。');
   return value;
+}
+
+// Never mount a draft editor with an empty placeholder collection. A save
+// against that placeholder would replace existing account drafts.
+export function AccountSection({ section, children }: { section: DeferredSection; children: React.ReactNode }) {
+  const { loadSection } = useUserDataStore();
+  const [state, setState] = useState<'loading' | 'ready' | 'failed'>('loading');
+  useEffect(() => {
+    if (state !== 'loading') return;
+    let active = true;
+    void loadSection(section).then(() => { if (active) setState('ready'); },
+      () => { if (active) setState('failed'); });
+    return () => { active = false; };
+  }, [loadSection, section, state]);
+  if (state === 'ready') return children;
+  return <div className="flex h-full items-center justify-center gap-2 text-sm text-muted-foreground" role="status">
+    {state === 'failed'
+      ? <>模块数据读取失败<Button variant="outline" size="sm" onClick={() => setState('loading')}>重试</Button></>
+      : <><LoaderCircle className="size-4 animate-spin" />正在加载…</>}
+  </div>;
 }

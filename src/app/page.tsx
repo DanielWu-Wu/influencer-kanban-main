@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
+import dynamic from 'next/dynamic';
 import { Button } from '@/components/ui/button';
 import { Sheet, SheetContent, SheetTitle } from '@/components/ui/sheet';
 import { useSettings } from '@/lib/data';
@@ -34,27 +35,17 @@ import {
   useTodos,
   useCalendarEvents,
 } from '@/lib/data';
-import PromptManager from '@/components/prompt-manager';
-import { CooperationProjectsPage } from '@/components/cooperation-projects-page';
-import { EmailTemplateManager } from '@/components/email-template-manager';
-import { ReminderPanel } from '@/components/reminder-panel';
-import { SettingsPanel } from '@/components/settings-panel';
 import { TodoBoard } from '@/components/todo-board';
-import { WorkCalendar } from '@/components/work-calendar';
-import { GmailPage, type GmailThreadOpenRequest } from '@/components/gmail-page';
+import type { GmailThreadOpenRequest } from '@/components/gmail-page';
 import { MailAccountSwitcher } from '@/components/mail-account-switcher';
 import { useMailAccounts } from '@/components/mail-account-provider';
-import { TencentExmailPage, type TencentExmailOpenRequest } from '@/components/tencent-exmail-page';
+import type { TencentExmailOpenRequest } from '@/components/tencent-exmail-page';
 import { buildDailyMailPreview } from '@/lib/daily-mail-preview';
 import type { DailyGmailTodo } from '@/lib/use-daily-gmail-todos';
-import {
-  CreatorProspectingPage,
-  type CreatorProspectingOpenRequest,
-} from '@/components/creator-prospecting-page';
+import type { CreatorProspectingOpenRequest } from '@/components/creator-prospecting-page';
 import { useAuth } from '@/components/auth-provider';
 import { useDailyGmailTodos } from '@/lib/use-daily-gmail-todos';
 import { useCooperationCalendarEvents } from '@/lib/use-cooperation-calendar-events';
-import { AdminAccountsPanel } from '@/components/admin-accounts-panel';
 import { scopedLocalStorageKey } from '@/lib/account-cache-scope';
 import {
   clearDashboardNavigationIntent,
@@ -69,11 +60,29 @@ import { AppUpdateNotice } from '@/components/app-update-notice';
 import { useMailTranslationPrefetch } from '@/lib/use-gmail-translation-prefetch';
 import { useInboxNewMail } from '@/lib/use-inbox-new-mail';
 import { toast } from 'sonner';
-import { useUserDataStore } from '@/components/user-data-provider';
+import { AccountSection, useUserDataStore } from '@/components/user-data-provider';
 import { USER_DATA_KEYS } from '@/lib/account-data-keys';
 import { parseMailAccountBindings } from '@/lib/mail-account-bindings';
 import { isUsableReminderConversation } from '@/lib/project-reminders';
+import { resolveMailReminderOpenSource } from '@/lib/mail-reminders';
 import type { TodoItem } from '@/lib/types';
+
+function loading() {
+  return <div role="status" className="flex h-full items-center justify-center gap-2 text-sm text-muted-foreground">
+    <LoaderCircle className="size-4 animate-spin" />正在加载…
+  </div>;
+}
+
+const CreatorProspectingPage = dynamic(() => import('@/components/creator-prospecting-page').then(m => m.CreatorProspectingPage), { loading });
+const CooperationProjectsPage = dynamic(() => import('@/components/cooperation-projects-page').then(m => m.CooperationProjectsPage), { loading });
+const SettingsPanel = dynamic(() => import('@/components/settings-panel').then(m => m.SettingsPanel), { loading });
+const AdminAccountsPanel = dynamic(() => import('@/components/admin-accounts-panel').then(m => m.AdminAccountsPanel), { loading });
+const WorkCalendar = dynamic(() => import('@/components/work-calendar').then(m => m.WorkCalendar), { loading });
+const EmailTemplateManager = dynamic(() => import('@/components/email-template-manager').then(m => m.EmailTemplateManager), { loading });
+const ReminderPanel = dynamic(() => import('@/components/reminder-panel').then(m => m.ReminderPanel), { loading });
+const PromptManager = dynamic(() => import('@/components/prompt-manager'), { loading });
+const GmailPage = dynamic(() => import('@/components/gmail-page').then(m => m.GmailPage), { loading });
+const TencentExmailPage = dynamic(() => import('@/components/tencent-exmail-page').then(m => m.TencentExmailPage), { loading });
 
 type View = 'kanban' | 'list' | 'email' | 'reminders' | 'settings' | 'accounts' | 'todo' | 'calendar' | 'prospecting' | 'gmail' | 'prompts' | 'draft-prompts';
 
@@ -214,7 +223,8 @@ export default function DashboardPage() {
   const { reminders, pendingReminders, addReminder, completeReminder, skipReminder } = useReminders();
   const { todos, addTodo, updateTodo, toggleTodo, deleteTodo } = useTodos();
   const { data: userData } = useUserDataStore();
-  const mailBindings = useMemo(() => parseMailAccountBindings(userData[USER_DATA_KEYS.MAIL_ACCOUNT_BINDINGS]), [userData]);
+  const bindingData = userData[USER_DATA_KEYS.MAIL_ACCOUNT_BINDINGS];
+  const mailBindings = useMemo(() => parseMailAccountBindings(bindingData), [bindingData]);
   const { events, addEvent, deleteEvent } = useCalendarEvents();
   const { settings, loading: settingsLoading } = useSettings();
   const {
@@ -223,6 +233,15 @@ export default function DashboardPage() {
     loading: mailAccountsLoading,
     selectAccount,
   } = useMailAccounts();
+  // Fetch the chunk in parallel with the account section, only after navigation.
+  useEffect(() => {
+    if (currentView === 'gmail') {
+      const chunk = activeAccount?.provider === 'tencent_exmail'
+        ? import('@/components/tencent-exmail-page') : import('@/components/gmail-page');
+      void chunk.catch(() => undefined);
+    }
+    if (currentView === 'reminders') void import('@/components/reminder-panel').catch(() => undefined);
+  }, [currentView, activeAccount?.provider]);
   const dailyGmail = useDailyGmailTodos(
     settings,
     Boolean(
@@ -297,6 +316,21 @@ export default function DashboardPage() {
       previewThread,
     });
   }, [changeView, dailyGmail.messageSnapshots, handleOpenGmailThread, mailAccounts, selectAccount]);
+
+  const handleOpenMailReminder = useCallback((todo: TodoItem) => {
+    try {
+      const source = resolveMailReminderOpenSource(todos, todo.id, mailAccounts);
+      selectAccount(source.mailAccountId);
+      if (source.provider === 'gmail') {
+        handleOpenGmailThread(source.threadRef!, { messageId: source.messageRef });
+      } else {
+        setTencentMessageOpenRequest(current => ({ mailAccountId: source.mailAccountId,
+          requestId: (current?.requestId || 0) + 1, folderRef: source.folderRef!,
+          providerMessageRef: source.messageRef, rfcMessageId: source.rfcMessageId, expectedRfcMessageId: source.rfcMessageId }));
+        changeView('gmail');
+      }
+    } catch (error) { toast.error(error instanceof Error ? error.message : '提醒关联的邮件无法打开。'); }
+  }, [changeView, handleOpenGmailThread, mailAccounts, selectAccount, todos]);
 
   const handleOpenProjectReminder = useCallback((todo: TodoItem) => {
     const reminder = todo.projectReminder;
@@ -763,6 +797,7 @@ export default function DashboardPage() {
 
           {currentView === 'reminders' && (
             <div className="app-workbench min-h-0 flex-1 rounded-xl p-4">
+              <AccountSection section="reminders">
               <ReminderPanel
                 reminders={reminders}
                 influencers={influencers}
@@ -770,6 +805,7 @@ export default function DashboardPage() {
                 onSkip={skipReminder}
                 onAddReminder={addReminder}
               />
+              </AccountSection>
             </div>
           )}
 
@@ -806,6 +842,7 @@ export default function DashboardPage() {
                 onToggle={toggleTodo}
                 onDelete={deleteTodo}
                 onOpenProjectReminder={handleOpenProjectReminder}
+                onOpenMailReminder={handleOpenMailReminder}
                 gmailItems={dailyGmail.items}
                 gmailLoading={dailyGmail.loading}
                 gmailRefreshing={dailyGmail.refreshing}
@@ -837,6 +874,7 @@ export default function DashboardPage() {
                 onRefreshCooperation={() => { void cooperationCalendar.refresh(); }}
                 onOpenCooperationProject={handleOpenCooperationProject}
                 onOpenProjectReminder={handleOpenProjectReminder}
+                onOpenMailReminder={handleOpenMailReminder}
                 onToggleTodo={toggleTodo}
               />
             </div>
@@ -846,7 +884,7 @@ export default function DashboardPage() {
             <div className={currentView === 'prospecting'
               ? 'app-workbench min-h-0 flex-1 overflow-hidden rounded-xl p-4'
               : 'hidden'}>
-              <CreatorProspectingPage openProspectRequest={prospectingOpenRequest} />
+              <CreatorProspectingPage active={currentView === 'prospecting'} openProspectRequest={prospectingOpenRequest} />
             </div>
           )}
 
@@ -856,6 +894,7 @@ export default function DashboardPage() {
                 ? 'min-h-0 flex-1 overflow-hidden rounded-xl'
                 : 'hidden'}
             >
+              <AccountSection section="mail">
               {activeAccount?.provider === 'tencent_exmail' ? (
                 <TencentExmailPage
                   key={activeAccount.mailAccountId}
@@ -871,6 +910,7 @@ export default function DashboardPage() {
                   onManageMailAccounts={() => changeView('settings')}
                 />
               )}
+              </AccountSection>
             </div>
           )}
         </main>

@@ -518,7 +518,9 @@ export function EmailGenerationTaskProvider({ children }: { children: ReactNode 
     return () => window.removeEventListener(GMAIL_AUTH_CACHE_RESET_EVENT, handleReset);
   }, [interruptGmailTasks]);
 
+  const hasTasks = tasks.length > 0;
   useEffect(() => {
+    if (!hasTasks) return;
     const timer = window.setInterval(() => {
       replaceTasks((current) => {
         const retained = pruneExpiredEmailGenerationTasks(current);
@@ -530,7 +532,7 @@ export function EmailGenerationTaskProvider({ children }: { children: ReactNode 
       });
     }, 60 * 1000);
     return () => window.clearInterval(timer);
-  }, [replaceTasks]);
+  }, [hasTasks, replaceTasks]);
 
   useEffect(() => {
     disposedRef.current = false;

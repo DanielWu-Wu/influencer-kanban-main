@@ -77,8 +77,8 @@ import {
   type FeishuRecordMatch,
 } from '@/lib/feishu-record-index';
 import type { FeishuBatchResult } from '@/lib/feishu-batch';
-import { getSupabaseBrowserClient } from '@/lib/supabase/client';
-import { getAccountCacheScope, scopedLocalStorageKey } from '@/lib/account-cache-scope';
+import { useProspectStorage } from '@/lib/use-prospect-storage';
+import { getAccountCacheScope } from '@/lib/account-cache-scope';
 import { executeProspectWriteTask, executeProspectWriteTaskBatch, recoverProspectWriteTask, writeTaskContextMatches, type ProspectWriteKind, type ProspectWriteStep, type ProspectWriteTask } from '@/lib/prospect-feishu-write';
 import { applyProspectBatchDefaults, canConfirmProspectDirection, canStartProspectRound, createProspectOutreachRound, resolveProspectContentTypes } from '@/lib/prospect-onboarding';
 import {
@@ -93,13 +93,10 @@ import {
   calculateRecentAverageViews,
   canCreateFeishuRecord,
   countryLabel,
-  CREATOR_PROSPECTS_DELETED_STORAGE_KEY,
   CREATOR_PROSPECTS_SCHEMA_VERSION,
-  CREATOR_PROSPECTS_STORAGE_KEY,
   extractYouTubeInputs,
   FALLBACK_PRODUCT_OPTIONS,
   inferLanguage,
-  migrateProspects,
   normalizeYouTubeKey,
   shouldAdvanceProspectingStage,
   type OutreachDraft,
@@ -819,26 +816,6 @@ async function requestFeishuBatch(
   return (result.data?.results || []) as FeishuBatchResult[];
 }
 
-function loadDeletedProspectIds() {
-  try {
-    const value = JSON.parse(localStorage.getItem(scopedLocalStorageKey(CREATOR_PROSPECTS_DELETED_STORAGE_KEY)) || '[]');
-    return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];
-  } catch {
-    return [];
-  }
-}
-
-function saveDeletedProspectIds(ids: string[]) {
-  localStorage.setItem(scopedLocalStorageKey(CREATOR_PROSPECTS_DELETED_STORAGE_KEY), JSON.stringify(Array.from(new Set(ids))));
-}
-
-function rememberDeletedProspect(id: string) {
-  rememberDeletedProspects([id]);
-}
-
-function rememberDeletedProspects(ids: string[]) {
-  saveDeletedProspectIds([...loadDeletedProspectIds(), ...ids]);
-}
 
 export type CreatorProspectingOpenRequest = {
   prospectId: string;
@@ -848,8 +825,10 @@ export type CreatorProspectingOpenRequest = {
 };
 
 export function CreatorProspectingPage({
+  active = true,
   openProspectRequest,
 }: {
+  active?: boolean;
   openProspectRequest?: CreatorProspectingOpenRequest;
 }) {
   const { settings } = useSettings();
@@ -861,11 +840,10 @@ export function CreatorProspectingPage({
   const [activeTab, setActiveTab] = useState<ProspectingTab>('import');
   const [input, setInput] = useState('');
   const [userPreference, setUserPreference] = useState('');
-  const [prospects, setProspects] = useState<Prospect[]>([]);
+  const componentAccountScope = useRef(getAccountCacheScope()).current;
+  const storage = useProspectStorage(componentAccountScope, accountData[USER_DATA_KEYS.DELETED_CREATOR_PROSPECTS], active);
+  const { prospects, setProspects, persistProspects, prospectsRef, loaded, cloudReady } = storage;
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
-  const [loaded, setLoaded] = useState(false);
-  const [cloudReady, setCloudReady] = useState(false);
-  const [cloudAvailable, setCloudAvailable] = useState(true);
   const videoTranslationAttemptsRef = useRef(new Set<string>());
   const [translatingVideoTitleIds, setTranslatingVideoTitleIds] = useState<string[]>([]);
   const [refreshingYouTubeIds, setRefreshingYouTubeIds] = useState<string[]>([]);
@@ -899,8 +877,6 @@ export function CreatorProspectingPage({
   const quickOperationIdRef = useRef('');
   const appliedOutreachTranslationTaskRef = useRef(new Set<string>());
   const pendingFeishuProspectIdsRef = useRef(new Set<string>());
-  const prospectsRef = useRef<Prospect[]>([]);
-  const componentAccountScope = useRef(getAccountCacheScope()).current;
   const writeMountedRef = useRef(true);
   const writeContext = {
     scope: getAccountCacheScope(), resourceUrl: settings.feishuUrl || '',
@@ -919,7 +895,6 @@ export function CreatorProspectingPage({
   const [writeReviewBusy, setWriteReviewBusy] = useState(false);
   const writeReviewRunRef = useRef(0);
   const checkedInterruptedTasksRef = useRef(new Set<string>());
-  const cloudSyncedUpdatedAtRef = useRef(new Map<string, string>());
 
   const beginProspectWrite = (ids: string[]) => {
     const overlapping = ids.filter((id) => pendingFeishuProspectIdsRef.current.has(id));
@@ -933,9 +908,6 @@ export function CreatorProspectingPage({
   };
 
 
-  useEffect(() => {
-    prospectsRef.current = prospects;
-  }, [prospects]);
 
   useEffect(() => {
     if (!loaded || !cloudReady) return;
@@ -958,138 +930,18 @@ export function CreatorProspectingPage({
             : '已只读核对飞书，结果仍需确认。请核实准确记录编号，勿重复建档。' }, updatedAt: new Date().toISOString() } : p));
       }).catch(() => { /* Keep the durable unknown state and its manual verification action. */ });
     }
-  }, [loaded, cloudReady, prospects]);
+  }, [loaded, cloudReady, prospects, setProspects]);
 
   useEffect(() => {
     if (openProspectRequest) setActiveTab('outreach');
   }, [openProspectRequest]);
 
-  useEffect(() => {
-    const deletedIds = new Set(loadDeletedProspectIds());
-    const localProspects = (() => {
-      try {
-        return migrateProspects(JSON.parse(localStorage.getItem(scopedLocalStorageKey(CREATOR_PROSPECTS_STORAGE_KEY)) || '[]'))
-          .filter((item) => !deletedIds.has(item.id));
-      } catch {
-        return [];
-      }
-    })();
-    setProspects(localProspects);
-    setLoaded(true);
 
-    const loadCloudProspects = async () => {
-      const supabase = getSupabaseBrowserClient();
-      if (!supabase) {
-        setCloudReady(true);
-        return;
-      }
-      const { data: authData } = await supabase.auth.getUser();
-      if (!authData.user || authData.user.id !== componentAccountScope || getAccountCacheScope() !== componentAccountScope) {
-        setCloudReady(true);
-        return;
-      }
-      const { data, error } = await supabase
-        .from('creator_prospects')
-        .select('data')
-        .eq('user_id', authData.user.id)
-        .order('updated_at', { ascending: false });
-      if (!writeMountedRef.current || getAccountCacheScope() !== componentAccountScope) return;
-      if (error) {
-        console.warn('云端红人开发状态读取失败，将继续使用本地数据:', error.message);
-        setCloudAvailable(false);
-        setCloudReady(true);
-        return;
-      }
-      const latestDeletedIds = new Set(loadDeletedProspectIds());
-      const cloudProspects = migrateProspects((data || []).map((row) => row.data))
-        .filter((item) => !latestDeletedIds.has(item.id));
-      cloudSyncedUpdatedAtRef.current = new Map(
-        cloudProspects.map((item) => [item.id, item.updatedAt]),
-      );
-      if (cloudProspects.length) {
-        setProspects((currentProspects) => {
-          const merged = new Map<string, Prospect>();
-          [...localProspects, ...cloudProspects, ...currentProspects].forEach((item) => {
-            if (latestDeletedIds.has(item.id)) return;
-            const current = merged.get(item.id);
-            if (!current || item.updatedAt > current.updatedAt) merged.set(item.id, item);
-          });
-          return Array.from(merged.values()).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-        });
-      }
-      setCloudReady(true);
-    };
-    void loadCloudProspects();
-  }, [componentAccountScope]);
-
-  useEffect(() => {
-    if (!loaded) return;
-    const flush = () => {
-      if (getAccountCacheScope() !== componentAccountScope) return;
-      localStorage.setItem(
-        scopedLocalStorageKey(CREATOR_PROSPECTS_STORAGE_KEY),
-        JSON.stringify(prospectsRef.current),
-      );
-    };
-    const timeout = window.setTimeout(flush, 250);
-    window.addEventListener('pagehide', flush);
-    return () => {
-      window.clearTimeout(timeout);
-      window.removeEventListener('pagehide', flush);
-    };
-  }, [componentAccountScope, loaded, prospects]);
-
-  useEffect(() => {
-    if (!loaded || !cloudReady || !cloudAvailable || !prospects.length) return;
-    const changedProspects = prospects.filter((prospect) => (
-      cloudSyncedUpdatedAtRef.current.get(prospect.id) !== prospect.updatedAt
-    ));
-    if (!changedProspects.length) return;
-    const timeout = window.setTimeout(async () => {
-      if (getAccountCacheScope() !== componentAccountScope || !writeMountedRef.current) return;
-      const supabase = getSupabaseBrowserClient();
-      if (!supabase) return;
-      const { data: authData } = await supabase.auth.getUser();
-      if (!authData.user || authData.user.id !== componentAccountScope || getAccountCacheScope() !== componentAccountScope || !writeMountedRef.current) return;
-      const { error } = await supabase.from('creator_prospects').upsert(
-        changedProspects.map((prospect) => ({
-          id: prospect.id,
-          user_id: authData.user!.id,
-          data: prospect,
-          created_at: prospect.createdAt,
-          updated_at: prospect.updatedAt,
-        })),
-      );
-      if (error) {
-        console.warn('云端红人开发状态保存失败:', error.message);
-        return;
-      }
-      changedProspects.forEach((prospect) => {
-        cloudSyncedUpdatedAtRef.current.set(prospect.id, prospect.updatedAt);
-      });
-    }, 600);
-    return () => window.clearTimeout(timeout);
-  }, [componentAccountScope, cloudAvailable, cloudReady, loaded, prospects]);
-
-  /*
-   * Keep localStorage as an offline fallback. Supabase becomes the durable source
-   * once the optional creator_prospects migration has been applied.
-   */
-  useEffect(() => {
-    try {
-      if (cloudReady && !cloudAvailable) {
-        console.info('红人开发台当前使用本地存储；执行 Supabase 迁移后会自动启用云同步。');
-      }
-    } catch {
-      // Logging must never block the workflow.
-    }
-  }, [cloudAvailable, cloudReady]);
-
-  const updateProspect = (id: string, patch: Partial<Prospect>) => {
+  const updateProspect = useCallback((id: string, patch: Partial<Prospect>) => {
     setProspects((current) => current.map((item) => (
       item.id === id ? { ...item, ...patch, updatedAt: new Date().toISOString() } : item
     )));
-  };
+  }, [setProspects]);
 
   useEffect(() => {
     if (!loaded) return;
@@ -1128,7 +980,7 @@ export function CreatorProspectingPage({
         error: undefined,
       });
     });
-  }, [emailGenerationTasks, getLatestTaskByKey, loaded, settings.emailSignature, prospects.length]);
+  }, [emailGenerationTasks, getLatestTaskByKey, loaded, settings.emailSignature, prospects.length, prospectsRef, updateProspect]);
 
   useEffect(() => {
     const prospectId = openProspectRequest?.prospectId;
@@ -1162,7 +1014,7 @@ export function CreatorProspectingPage({
         error: '任务已中断，请重新点击生成。',
       });
     }
-  }, [getLatestTaskByKey, loaded, openProspectRequest, prospects.length]);
+  }, [getLatestTaskByKey, loaded, openProspectRequest, prospects.length, prospectsRef, updateProspect]);
 
   const updateProspectEmail = (id: string, value: string) => {
     setProspects((current) => current.map((item) => (
@@ -1420,20 +1272,22 @@ export function CreatorProspectingPage({
     }
   };
 
-  const invitationProspects = useMemo(
-    () => prospects.filter((item) => item.workflowStatus === 'invitation_pending'),
-    [prospects],
-  );
-  const outreachProspects = useMemo(
-    () => prospects.filter((item) => ['outreach_pending', 'outreach_generated'].includes(item.workflowStatus)),
-    [prospects],
-  );
-  const importProspects = useMemo(
-    () => prospects.filter((item) =>
-      !['invitation_pending', 'outreach_pending', 'outreach_generated', 'gmail_draft_saved', 'skipped'].includes(item.workflowStatus),
-    ),
-    [prospects],
-  );
+  const { invitationProspects, outreachProspects, importProspects, historyProspects } = useMemo(() => {
+    const invitationProspects: Prospect[] = [], outreachProspects: Prospect[] = [];
+    const importProspects: Prospect[] = [], historyProspects: Prospect[] = [];
+    for (const item of prospects) {
+      switch (item.workflowStatus) {
+        case 'invitation_pending': invitationProspects.push(item); break;
+        case 'outreach_pending':
+        case 'outreach_generated': outreachProspects.push(item); break;
+        case 'gmail_draft_saved':
+        case 'skipped': break;
+        default: importProspects.push(item); continue;
+      }
+      historyProspects.push(item);
+    }
+    return { invitationProspects, outreachProspects, importProspects, historyProspects };
+  }, [prospects]);
   const tabCounts = useMemo(() => ({
     import: importProspects.length,
     invitation: invitationProspects.length,
@@ -1573,6 +1427,7 @@ export function CreatorProspectingPage({
     activeTab,
     invitationProspects,
     loaded,
+    setProspects,
     settings.customApiUrl,
     settings.customModelName,
     settings.modelProvider,
@@ -2505,19 +2360,17 @@ export function CreatorProspectingPage({
     resourceContentTypeManualIdsRef.current.clear();
   };
 
-  const saveWriteTask = (id: string, task: ProspectWriteTask, patch: Partial<Prospect> = {}) => {
+  const saveWriteTask = async (id: string, task: ProspectWriteTask, patch: Partial<Prospect> = {}) => {
     if (!writeMountedRef.current || task.scope !== getAccountCacheScope() || task.scope !== componentAccountScope) throw new Error('账号已变化，已停止处理。');
     const next = prospectsRef.current.map((item) => item.id === id
       ? { ...item, ...patch, ...(item.feishuWriteBacklog?.some((t) => t.id === task.id)
         ? { feishuWriteBacklog: item.feishuWriteBacklog.map((t) => t.id === task.id ? structuredClone(task) : t) }
         : { feishuWriteTask: structuredClone(task) }), updatedAt: new Date().toISOString() } : item);
-    // Commit the journal synchronously before any external write; quota failures block writes.
-    localStorage.setItem(scopedLocalStorageKey(CREATOR_PROSPECTS_STORAGE_KEY), JSON.stringify(next));
-    prospectsRef.current = next;
-    setProspects(next);
+    if (!next.some(item => item.id === id)) throw new Error('该线索已移除，已停止写入。');
+    await persistProspects(next);
   };
 
-  const applyWriteStep = (id: string, task: ProspectWriteTask, step: ProspectWriteStep) => {
+  const applyWriteStep = async (id: string, task: ProspectWriteTask, step: ProspectWriteStep) => {
     const patch: Partial<Prospect> = step.key === 'resource'
       ? { resourceStatus: 'exists', resourceRecordId: step.recordId }
       : step.key === 'development'
@@ -2525,7 +2378,7 @@ export function CreatorProspectingPage({
         : step.key === 'invitation'
           ? { stageSyncNotice: undefined, syncError: undefined }
         : { syncError: undefined };
-    saveWriteTask(id, task, patch);
+    await saveWriteTask(id, task, patch);
     invalidateFeishuRecordsCache(step.url);
   };
 
@@ -2587,7 +2440,7 @@ export function CreatorProspectingPage({
     if (!current() && writeMountedRef.current && task.scope === getAccountCacheScope()) {
       const stopped = recoverProspectWriteTask(result)!;
       stopped.error = '目标表或映射已变化，已停止后续操作；请恢复原配置后核实。';
-      saveWriteTask(id, stopped);
+      await saveWriteTask(id, stopped);
       return stopped;
     }
     return result;
@@ -2600,7 +2453,8 @@ export function CreatorProspectingPage({
     const mapping = structuredClone(settings.feishuProspectingFieldMapping || {});
     const resourceMapping = structuredClone(settings.feishuFieldMapping || {});
     const frozen = structuredClone(items).filter((item) => beginProspectWrite([item.id]));
-    let preparationSnapshots: Promise<[FeishuRecordSnapshot, FeishuRecordSnapshot]> | undefined;
+    type Index = ReturnType<typeof buildFeishuRecordIndex>;
+    let preparationIndexes: Promise<[Index, Index]> | undefined;
     const prepared: Array<{ clientId: string; task: ProspectWriteTask }> = [];
     const validationSnapshots = new Map<string, Promise<FeishuRecordSnapshot>>();
     const resourceOwners = new Map<string, string>();
@@ -2629,7 +2483,7 @@ export function CreatorProspectingPage({
         const previous = live.feishuWriteTask;
         const mayAdvance = kind === 'invitation' && source.feishuRecordId && previous?.steps.some((s) => s.key === 'development' && s.status === 'success');
         if (previous && previous.status !== 'success' && previous.steps.length && !mayAdvance) return;
-        saveWriteTask(source.id, task, mayAdvance && previous && previous.status !== 'success'
+        await saveWriteTask(source.id, task, mayAdvance && previous && previous.status !== 'success'
           ? { feishuWriteBacklog: [...(live.feishuWriteBacklog || []), previous] } : {});
         if (source.emailSelectionRequired) throw new Error('请先在该行选择准确邮箱。');
         if (!['resolved', 'dedupe_completed'].includes(source.workflowStatus)) throw new Error('请先完成频道识别。');
@@ -2650,17 +2504,18 @@ export function CreatorProspectingPage({
             const record = await readFeishuRecord(context.developmentUrl, source.feishuRecordId);
             add('invitation', context.developmentUrl, { [mapping.prospectingStatus]: WORKFLOW_META.invitation_pending.label }, record);
           }
-          saveWriteTask(source.id, task, { workflowStatus: 'invitation_pending', priority: source.priority || 'medium',
+          await saveWriteTask(source.id, task, { workflowStatus: 'invitation_pending', priority: source.priority || 'medium',
             stageSyncNotice: mapping.prospectingStatus ? '邀约阶段正在同步飞书。' : '未映射开发流程状态，阶段仅保存在工作台。', syncError: undefined });
           moved.push(source.id); prepared.push({ clientId: source.id, task }); return;
         }
         if (!context.resourceUrl || !context.developmentUrl) throw new Error('请先连接资源库和开发记录表。');
         if (!mapping.channelUrl || !(resourceMapping.channelUrl || resourceMapping.channelId)) throw new Error('请先配置资源库和开发记录表的频道链接字段映射，以便准确查重。');
-        preparationSnapshots ||= Promise.all([
-          loadResources(),
-          fetchFeishuRecordSnapshot(context.developmentUrl, { fieldNames: getRequiredDedupeFields(mapping) }),
+        preparationIndexes ||= Promise.all([
+          loadResources().then(({ records }) => buildFeishuRecordIndex(records, resourceMapping)),
+          fetchFeishuRecordSnapshot(context.developmentUrl, { fieldNames: getRequiredDedupeFields(mapping) })
+            .then(({ records }) => buildFeishuRecordIndex(records, mapping)),
         ]);
-        const [resources, developments] = await preparationSnapshots;
+        const [resourceIndex, developmentIndex] = await preparationIndexes;
         if (!current()) return;
         const confirmedMatch = (match: FeishuRecordMatch, linkedId?: string): FeishuRecordMatch => {
           if (match.kind !== 'suspected') return match;
@@ -2668,12 +2523,12 @@ export function CreatorProspectingPage({
           if (source.ignoredSuspectedRecordIds?.includes(match.record.record_id)) return { kind: 'none' };
           return match;
         };
-        const resourceMatch = confirmedMatch(findFeishuRecordMatch(source, buildFeishuRecordIndex(resources.records, resourceMapping)), source.resourceStatus === 'exists' ? source.resourceRecordId : undefined);
-        const developmentMatch = confirmedMatch(findFeishuDevelopmentHistoryMatch(source, buildFeishuRecordIndex(developments.records, mapping), source.previousDevelopmentRecordId), source.previousDevelopmentRecordId);
+        const resourceMatch = confirmedMatch(findFeishuRecordMatch(source, resourceIndex), source.resourceStatus === 'exists' ? source.resourceRecordId : undefined);
+        const developmentMatch = confirmedMatch(findFeishuDevelopmentHistoryMatch(source, developmentIndex, source.previousDevelopmentRecordId), source.previousDevelopmentRecordId);
         const resource = resourceMatch.kind === 'exact' ? resourceMatch.record : undefined;
         const development = developmentMatch.kind === 'exact' ? developmentMatch.record : undefined;
         if ([resourceMatch.kind, developmentMatch.kind].some((value) => value === 'suspected' || value === 'conflict')) {
-          task.status = 'review'; task.error = '有疑似重复或匹配冲突，请先飞书查重并确认关联。'; saveWriteTask(source.id, task, {
+          task.status = 'review'; task.error = '有疑似重复或匹配冲突，请先飞书查重并确认关联。'; await saveWriteTask(source.id, task, {
             resourceStatus: resourceMatch.kind === 'exact' ? 'exists' : resourceMatch.kind === 'none' ? 'missing' : resourceMatch.kind,
             developmentStatus: developmentMatch.kind === 'exact' ? 'history_exists' : developmentMatch.kind === 'none' ? 'missing' : developmentMatch.kind,
             resourceRecordId: resourceMatch.kind === 'suspected' || resourceMatch.kind === 'exact' ? resourceMatch.record.record_id : undefined,
@@ -2687,14 +2542,14 @@ export function CreatorProspectingPage({
           ...recordEmailCandidates(development, mapping, 'development'),
         ], { replaceSources: ['resource', 'development'] });
         if (emailPatch.emailSelectionRequired || normalizeFeishuEmailValue(emailPatch.publicEmail) !== normalizeFeishuEmailValue(source.publicEmail)) {
-          task.status = 'review'; task.error = '发现不同邮箱，请在该行选择后重新操作。'; saveWriteTask(source.id, task, emailPatch); return;
+          task.status = 'review'; task.error = '发现不同邮箱，请在该行选择后重新操作。'; await saveWriteTask(source.id, task, emailPatch); return;
         }
           if ((kind === 'resource' || kind === 'quick') && !resource && !source.resourceRecordId) {
             // Multiple selected rounds of one channel must not create multiple profiles.
             const creatorKey = source.channelId || normalizeYouTubeKey(source.url || source.inputUrl);
             if (resourceOwners.has(creatorKey)) throw new Error('本批次已有该频道正在建档，请完成后再发起下一轮。');
             resourceOwners.set(creatorKey, source.id);
-            task.progress = '正在识别频道类型'; saveWriteTask(source.id, task);
+            task.progress = '正在识别频道类型'; await saveWriteTask(source.id, task);
             const classification = await resolveProspectContentTypes(source, async () => {
               if (!resourceMapping.contentType) return [];
               const options = await loadContentTypeOptions(resourceMapping.contentType);
@@ -2704,11 +2559,11 @@ export function CreatorProspectingPage({
             if (!current()) return;
             const latest = prospectsRef.current.find((item) => item.id === source.id);
             const types = latest?.resourceContentTypesManual ? latest.resourceContentTypes || [] : classification.values;
-            saveWriteTask(source.id, task, { resourceContentTypes: types, resourceContentTypeNotice: latest?.resourceContentTypesManual ? undefined : classification.notice });
-            add('resource', context.resourceUrl, buildResourceFields(source, resourceMapping, types), undefined, getFeishuCandidateRecordIds(source, buildFeishuRecordIndex(resources.records, resourceMapping)));
+            await saveWriteTask(source.id, task, { resourceContentTypes: types, resourceContentTypeNotice: latest?.resourceContentTypesManual ? undefined : classification.notice });
+            add('resource', context.resourceUrl, buildResourceFields(source, resourceMapping, types), undefined, getFeishuCandidateRecordIds(source, resourceIndex));
           }
           if ((kind === 'development' || kind === 'quick') && !source.feishuRecordId) {
-            add('development', context.developmentUrl, buildDevelopmentFields({ ...source, workflowStatus: advanceToInvitation ? 'invitation_pending' : 'dedupe_completed' }, mapping), undefined, getFeishuCandidateRecordIds(source, buildFeishuRecordIndex(developments.records, mapping)));
+            add('development', context.developmentUrl, buildDevelopmentFields({ ...source, workflowStatus: advanceToInvitation ? 'invitation_pending' : 'dedupe_completed' }, mapping), undefined, getFeishuCandidateRecordIds(source, developmentIndex));
           }
           if ((kind === 'development' || kind === 'quick') && resource) {
             const sync = buildResourceEmailSyncPreview({ ...source, resourceRecordId: resource.record_id }, resource, resourceMapping.email);
@@ -2716,10 +2571,10 @@ export function CreatorProspectingPage({
           }
           const identityChanged = (source.resourceRecordId && resource?.record_id !== source.resourceRecordId);
           if (identityChanged) {
-            task.status = 'review'; task.error = '关联或历史开发记录发生变化，请查看本轮写入内容后确认。'; saveWriteTask(source.id, task); return;
+            task.status = 'review'; task.error = '关联或历史开发记录发生变化，请查看本轮写入内容后确认。'; await saveWriteTask(source.id, task); return;
           }
           task.preparationMs = Math.round(performance.now() - startedAt);
-          saveWriteTask(source.id, task, {
+          await saveWriteTask(source.id, task, {
             ...(resource ? { resourceRecordId: resource.record_id, resourceStatus: 'exists' as const } : {}),
             ...(development ? { previousDevelopmentRecordId: development.record_id, repeatOutreach: true } : {}),
             ...(advanceToInvitation && !mapping.prospectingStatus ? { stageSyncNotice: '未映射开发流程状态，阶段仅保存在工作台。' } : {}),
@@ -2732,7 +2587,7 @@ export function CreatorProspectingPage({
           const next = recoverProspectWriteTask(stored || task)!;
           const uncertain = next.steps.some((step) => step.status === 'writing' || step.status === 'unknown');
           next.status = uncertain ? 'unknown' : 'failed'; next.error = error instanceof Error ? error.message : '处理失败';
-          try { saveWriteTask(source.id, next); } catch { toast.error('无法保存写入状态，已停止后续操作。请勿重复建档。'); }
+          try { await saveWriteTask(source.id, next); } catch { toast.error('无法保存写入状态，已停止后续操作。请勿重复建档。'); }
         }
       } finally {
         if (writeMountedRef.current && context.scope === getAccountCacheScope() && !writeTaskContextMatches(task, writeContextRef.current)) {
@@ -2740,7 +2595,7 @@ export function CreatorProspectingPage({
           if (stored?.id === task.id) {
             const stopped = recoverProspectWriteTask(stored)!;
             stopped.error = '目标表或映射已变化，已停止处理；请恢复原配置后继续。';
-            try { saveWriteTask(source.id, stopped); } catch { /* Keep the last durable journal. */ }
+            try { await saveWriteTask(source.id, stopped); } catch { /* Keep the last durable journal. */ }
           }
         }
         if (!prepared.some((entry) => entry.clientId === source.id)) finishProspectWrite([source.id]);
@@ -2752,8 +2607,8 @@ export function CreatorProspectingPage({
         save: saveWriteTask,
         validate: (step, task) => validateQuietStep(step, task, validationSnapshots),
         write: (step) => requestFeishuBatch(step.action, step.url, step.batch?.operationId || step.operationId, step.batch!.items),
-        applied: (id, step, task) => {
-          applyWriteStep(id, task, step);
+        applied: async (id, step, task) => {
+          await applyWriteStep(id, task, step);
           if (step.key === 'development' && task.advanceToInvitation) moved.push(id);
         },
       });
@@ -2764,7 +2619,7 @@ export function CreatorProspectingPage({
         if (writeMountedRef.current && context.scope === getAccountCacheScope()) {
           const stored = prospectsRef.current.find((p) => p.id === clientId)?.feishuWriteTask;
           if (stored?.id === task.id && (['writing', 'checking'].includes(stored.status) || !writeTaskContextMatches(task, writeContextRef.current))) {
-            try { saveWriteTask(clientId, recoverProspectWriteTask(stored)!); } catch { /* Keep durable recovery journal. */ }
+            try { await saveWriteTask(clientId, recoverProspectWriteTask(stored)!); } catch { /* Keep durable recovery journal. */ }
           }
         }
       }
@@ -2773,11 +2628,13 @@ export function CreatorProspectingPage({
     }
     if (context.scope !== getAccountCacheScope() || !writeMountedRef.current) return;
     if (moved.length) {
-      setSelectedIds((ids) => ids.filter((id) => !moved.includes(id)));
+      const movedIds = new Set(moved);
+      setSelectedIds(ids => ids.filter(id => !movedIds.has(id)));
       if (advanceToInvitation || shouldAdvanceProspectingStage(importProspects.map((p) => p.id), moved)) setActiveTab('invitation');
     }
     if (items.length > 1) {
-      const successCount = prepared.filter(({ clientId }) => prospectsRef.current.find((p) => p.id === clientId)?.feishuWriteTask?.status === 'success').length;
+      const completed = new Set(prospectsRef.current.filter(p => p.feishuWriteTask?.status === 'success').map(p => p.id));
+      const successCount = prepared.filter(({ clientId }) => completed.has(clientId)).length;
       toast.info(`本次处理 ${items.length} 条，完成 ${successCount} 条；其余请查看行内状态。`);
     }
   };
@@ -2798,9 +2655,8 @@ export function CreatorProspectingPage({
       if (getAccountCacheScope() !== componentAccountScope) return;
       const replacingIds = new Set(rounds.map((round) => round.id));
       const next = [...rounds, ...prospectsRef.current.filter((item) => !replacingIds.has(item.id))];
-      // Persist the independent round before any external request.
-      localStorage.setItem(scopedLocalStorageKey(CREATOR_PROSPECTS_STORAGE_KEY), JSON.stringify(next));
-      prospectsRef.current = next; setProspects(next); setSelectedIds(rounds.map((round) => round.id));
+      await persistProspects(next);
+      setSelectedIds(rounds.map((round) => round.id));
       await startQuietFeishuWrite(rounds, 'quick', new Map(), true);
     } catch (error) { toast.error(error instanceof Error ? error.message : '本轮建档未完成，请查看行内状态。'); }
     finally { targets.forEach((item) => onboardingSourcesRef.current.delete(item.id)); }
@@ -2857,10 +2713,10 @@ export function CreatorProspectingPage({
         if (!record || (step.action === 'batchCreate' && step.knownRecordIds?.includes(id))) throw new Error('请填写本次新建记录的准确编号，不能关联已有历史记录。');
         if (!Object.entries(step.fields).every(([field, value]) => flattenFeishuValue(record.fields[field]) === flattenFeishuValue(value))) throw new Error('该记录与本次提交内容不一致，不能确认成功。');
         step.recordId = id; step.status = 'success'; step.error = undefined;
-        applyWriteStep(prospect.id, task, step);
+        await applyWriteStep(prospect.id, task, step);
         task.status = task.steps.every((s) => s.status === 'success') ? 'success' : 'failed';
         task.error = task.status === 'success' ? undefined : '已核实成功；请点击重试继续未完成步骤。';
-        saveWriteTask(prospect.id, task);
+        await saveWriteTask(prospect.id, task);
       } else {
         if (step.action === 'batchUpdate') {
           const record = snapshot.records.find((r) => r.record_id === step.recordId);
@@ -2869,7 +2725,7 @@ export function CreatorProspectingPage({
           step.before = Object.fromEntries(Object.keys(step.fields).map((f) => [f, record.fields[f] ?? '']));
         }
         step.status = 'pending'; task.status = 'pending'; task.error = undefined;
-        saveWriteTask(prospect.id, task);
+        await saveWriteTask(prospect.id, task);
         await executeQuietTask(prospect.id, task);
       }
       setWriteReviewId(null);
@@ -3498,6 +3354,12 @@ export function CreatorProspectingPage({
     toast.success('已标记为跳过。');
   };
 
+  if (!loaded && storage.error) {
+    return <div role="alert" className="flex items-center gap-3 p-4 text-sm text-amber-800">
+      {storage.error} 旧数据已保留。<Button variant="outline" size="sm" onClick={storage.retry}>重试</Button>
+    </div>;
+  }
+
   if (!loaded) {
     return (
       <div className="flex h-full items-center justify-center">
@@ -3508,31 +3370,22 @@ export function CreatorProspectingPage({
 
   const handleRemoveProspects = async (ids: string[]) => {
     if (deletingProspects) return;
-    const uniqueIds = Array.from(new Set(ids)).filter((id) => prospects.some((item) => item.id === id));
+    const knownIds = new Set(prospects.map(item => item.id));
+    const uniqueIds = Array.from(new Set(ids)).filter(id => knownIds.has(id));
     if (!uniqueIds.length) return;
 
+    if (uniqueIds.some(id => pendingFeishuProspectIdsRef.current.has(id) || onboardingSourcesRef.current.has(id))) {
+      toast.error('正在建档，请在处理结束后再移除。');
+      return;
+    }
     setDeletingProspects(true);
-    rememberDeletedProspects(uniqueIds);
-    setProspects((current) => current.filter((item) => !uniqueIds.includes(item.id)));
-    setSelectedIds((current) => current.filter((item) => !uniqueIds.includes(item)));
-
     try {
-      const supabase = getSupabaseBrowserClient();
-      if (supabase) {
-        const { data: authData } = await supabase.auth.getUser();
-        if (authData.user) {
-          const { error } = await supabase
-            .from('creator_prospects')
-            .delete()
-            .in('id', uniqueIds)
-            .eq('user_id', authData.user.id);
-          if (error) throw error;
-        }
-      }
-      toast.success(`已从开发台删除 ${uniqueIds.length} 条线索。`);
+      await storage.remove(uniqueIds);
+      const removed = new Set(uniqueIds);
+      setSelectedIds(current => current.filter(id => !removed.has(id)));
+      toast.success(`已从本机移除 ${uniqueIds.length} 条线索，24 小时内可撤销。`);
     } catch (error) {
-      console.warn('云端红人线索批量删除失败:', error instanceof Error ? error.message : error);
-      toast.warning('已从当前列表删除；云端清理暂时失败，下次打开也会继续隐藏这些记录。');
+      toast.error(error instanceof Error ? error.message : '移除失败，原记录已保留。');
     } finally {
       setDeletingProspects(false);
     }
@@ -3550,7 +3403,27 @@ export function CreatorProspectingPage({
             <p className="text-sm text-muted-foreground">从频道录入到 Gmail 草稿的人工确认式线索流程</p>
           </div>
         </div>
+        <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+          <span role="status">{storage.status}</span>
+          {storage.undoCount > 0 && <Button size="sm" variant="outline" onClick={storage.restore}
+            disabled={deletingProspects} title="可在本机恢复 24 小时内移除的线索">
+            撤销上次移除（{storage.undoCount}）
+          </Button>}
+        </div>
       </header>
+      {storage.capacityWarning && <p role="status" className="bg-amber-50 px-4 py-1 text-xs text-amber-900">{storage.capacityWarning}</p>}
+      {storage.error && <div role="alert" className="flex items-center gap-2 bg-amber-50 px-4 py-1 text-xs text-amber-900">
+        {storage.error}<Button variant="ghost" size="sm" onClick={storage.retry}>重试</Button>
+      </div>}
+      {storage.conflict && <div role="alert" className="flex flex-wrap items-center gap-2 bg-amber-50 px-4 py-1 text-xs text-amber-900">
+        <span>{storage.conflict.conflict?.title || storage.conflict.id} 有两份修改，已暂停该条同步。</span>
+        <span>本页 · {storage.conflict.value ? storage.conflict.value.publicEmail || '未填邮箱' : '已移除'}</span>
+        <span>另一版本 · {storage.conflict.conflict?.publicEmail || '未填邮箱'}</span>
+        <Button size="sm" variant="outline" onClick={() => storage.resolve(storage.conflict!, false)}>使用另一版本</Button>
+        <Button size="sm" variant="outline" onClick={() => storage.resolve(storage.conflict!, true)}>
+          {storage.conflict.value ? '保留本机' : '确认移除'}
+        </Button>
+      </div>}
 
       {writeReviewId && (() => {
         const prospect = prospects.find((p) => p.id === writeReviewId);
@@ -3615,7 +3488,7 @@ export function CreatorProspectingPage({
         {activeTab === 'import' && (
           <InfluencerImportTab
             prospects={importProspects}
-            historyProspects={prospects.filter((p) => !importProspects.some((item) => item.id === p.id))}
+            historyProspects={historyProspects}
             selectedIds={selectedIds}
             input={input}
             preference={userPreference}
@@ -3641,11 +3514,11 @@ export function CreatorProspectingPage({
             onToggleSelected={(id, checked) => setSelectedIds((current) => (
               checked ? Array.from(new Set([...current, id])) : current.filter((item) => item !== id)
             ))}
-            onToggleAll={(ids, checked) => setSelectedIds((current) => (
-              checked
-                ? Array.from(new Set([...current, ...ids]))
-                : current.filter((id) => !ids.includes(id))
-            ))}
+            onToggleAll={(ids, checked) => setSelectedIds(current => {
+              if (checked) return Array.from(new Set([...current, ...ids]));
+              const removed = new Set(ids);
+              return current.filter(id => !removed.has(id));
+            })}
             onConfirmSuspected={(id) => updateProspect(id, {
               dedupeStatus: 'unique',
               resourceStatus: prospects.find((item) => item.id === id)?.resourceStatus === 'suspected' ? 'missing' : prospects.find((item) => item.id === id)?.resourceStatus,
@@ -3725,27 +3598,7 @@ export function CreatorProspectingPage({
                     ? '已关联历史开发记录；当前手动邮箱保持不变。'
                     : '已关联为历史开发记录，可以新建本轮开发记录。');
             }}
-            onRemove={(id) => {
-              rememberDeletedProspect(id);
-              setProspects((current) => current.filter((item) => item.id !== id));
-              setSelectedIds((current) => current.filter((item) => item !== id));
-              const supabase = getSupabaseBrowserClient();
-              if (supabase) {
-                void supabase.auth.getUser().then(({ data: authData }) => {
-                  if (!authData.user) return null;
-                  return supabase
-                    .from('creator_prospects')
-                    .delete()
-                    .eq('id', id)
-                    .eq('user_id', authData.user.id);
-                }).then((result) => {
-                  if (result?.error) {
-                    console.warn('云端红人线索删除失败:', result.error.message);
-                    toast.warning('已从当前列表删除；云端清理暂时失败，下次打开也会继续隐藏这条记录。');
-                  }
-                });
-              }
-            }}
+            onRemove={id => void handleRemoveProspects([id])}
             onRemoveMany={handleRemoveProspects}
             onClearInput={() => setInput('')}
           />

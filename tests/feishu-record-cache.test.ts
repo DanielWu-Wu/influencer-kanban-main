@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   clearFeishuRecordsCache,
   fetchFeishuRecordSnapshot,
+  mailCreatorFields,
   invalidateFeishuRecordsCache,
 } from '../src/lib/feishu-record-cache';
 
@@ -37,6 +38,62 @@ test('不完整分页不能被当成完整查重快照', async () => {
     globalThis.fetch = originalFetch;
     clearFeishuRecordsCache();
   }
+});
+
+test('飞书读满十页后继续取最后一条，复用完整投影，不能漏掉第 5001 条', async () => {
+  clearFeishuRecordsCache();
+  const original = globalThis.fetch;
+  const url = 'https://example.feishu.cn/base/many';
+  const fieldNames = mailCreatorFields({ channelId: '标识', email: '通讯地址', channelName: '频道' });
+  let pages = 0;
+  try {
+    globalThis.fetch = async (_, options) => {
+      const body = JSON.parse(String(options?.body));
+      assert.equal(body.pageSize, 500);
+      assert.equal(body.pageToken, pages ? String(pages) : undefined);
+      assert.equal(body.action, 'search');
+      assert.deepEqual(body.fieldNames, [...fieldNames].sort());
+      const start = pages * 500;
+      const items = Array.from({ length: pages === 10 ? 1 : 500 }, (_, i) => ({
+        record_id: String(start + i), fields: { 标识: 'id' + (start + i) },
+      }));
+      pages++;
+      return Response.json({ success: true, data: { items, has_more: pages < 11, page_token: String(pages) } });
+    };
+    const snapshot = await fetchFeishuRecordSnapshot(url, { fieldNames });
+    assert.equal(snapshot.records.length, 5001);
+    assert.equal(snapshot.records.at(-1)?.fields.标识, 'id5000');
+    assert.equal((await fetchFeishuRecordSnapshot(url, { fieldNames })).records, snapshot.records);
+    assert.equal(pages, 11);
+  } finally { globalThis.fetch = original; clearFeishuRecordsCache(); }
+});
+
+test('游标循环、跨页记录重复、读取期间失效均不能留下半份快照', async () => {
+  const original = globalThis.fetch;
+  const url = 'https://example.feishu.cn/base/stale';
+  try {
+    for (const mode of ['cursor', 'duplicate', 'invalidated']) {
+      clearFeishuRecordsCache();
+      let calls = 0;
+      globalThis.fetch = async () => {
+        calls++;
+        if (mode === 'invalidated') {
+          await Promise.resolve(); // Invalidate after the request has been registered, before its response.
+          invalidateFeishuRecordsCache(url);
+        }
+        const item = { record_id: mode === 'duplicate' ? 'same' : String(calls), fields: {} };
+        return Response.json({ success: true, data: {
+          items: [item], has_more: calls <= 2, page_token: mode === 'cursor' ? 'same' : String(calls),
+        } });
+      };
+      await assert.rejects(fetchFeishuRecordSnapshot(url), /无法|重新读取/);
+      assert.equal(calls, mode === 'invalidated' ? 1 : 2);
+      globalThis.fetch = async () => Response.json({ success: true, data: { items: [], has_more: false } });
+      const next = await fetchFeishuRecordSnapshot(url);
+      assert.equal(next.cacheHit, false);
+      assert.equal(next.records.length, 0);
+    }
+  } finally { globalThis.fetch = original; clearFeishuRecordsCache(); }
 });
 
 test('60秒快照复用、进行中请求去重、按 URL 失效与强制刷新', async () => {

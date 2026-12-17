@@ -44,6 +44,7 @@ import {
 import { collectGmailThreadParticipants } from '@/lib/gmail-reply-target';
 import {
   fetchFeishuRecordsCached,
+  mailCreatorFields,
   type CachedFeishuRecord as FeishuRecord,
 } from '@/lib/feishu-record-cache';
 import {
@@ -1265,6 +1266,7 @@ export function GmailInbox({
   useEffect(() => {
     const runId = avatarPrefetchRunRef.current + 1;
     avatarPrefetchRunRef.current = runId;
+    if (!active) return;
     const timer = window.setTimeout(() => {
       async function prefetchCurrentPageAvatars() {
         const mapping = settings.feishuFieldMapping || {};
@@ -1288,7 +1290,7 @@ export function GmailInbox({
         const targetEmails = new Set(threadContacts.flatMap((item) => item.emails));
 
         try {
-          const records = await fetchFeishuRecordsCached(settings.feishuUrl);
+          const records = await fetchFeishuRecordsCached(settings.feishuUrl, { fieldNames: mailCreatorFields(mapping) });
           if (runId !== avatarPrefetchRunRef.current) return;
 
           const profileByEmail = new Map<string, CreatorAvatarProfile>();
@@ -1395,9 +1397,11 @@ export function GmailInbox({
     }, 300);
 
     return () => {
+      avatarPrefetchRunRef.current++;
       window.clearTimeout(timer);
     };
   }, [
+    active,
     auth?.email,
     settings.feishuFieldMapping,
     settings.feishuUrl,

@@ -53,10 +53,10 @@ export function writeTaskContextMatches(task: ProspectWriteTask, context: Pick<P
 /** Unknown submissions retain their envelope. Certified failures may retry this row alone. */
 export async function executeProspectWriteTask(task: ProspectWriteTask, io: {
   current: () => boolean;
-  save: (task: ProspectWriteTask) => void;
+  save: (task: ProspectWriteTask) => void | Promise<void>;
   validate: (step: ProspectWriteStep) => Promise<string | undefined>;
   write: (step: ProspectWriteStep) => Promise<FeishuBatchResult>;
-  applied: (step: ProspectWriteStep, task: ProspectWriteTask) => void;
+  applied: (step: ProspectWriteStep, task: ProspectWriteTask) => void | Promise<void>;
 }): Promise<ProspectWriteTask> {
   const next = structuredClone(task);
   for (const step of next.steps) {
@@ -68,48 +68,49 @@ export async function executeProspectWriteTask(task: ProspectWriteTask, io: {
       || (step.action === 'batchUpdate' && !['success', 'unknown', 'writing'].includes(step.status))
     )) delete step.batch;
   }
-  const save = () => { if (io.current()) io.save(structuredClone(next)); };
+  const save = async () => { if (io.current()) await io.save(structuredClone(next)); };
   for (let i = 0; i < next.steps.length; i++) {
     if (!io.current()) return next;
     const step = next.steps[i];
     if (step.status === 'success') continue;
     if (step.status === 'unknown' || step.status === 'writing') {
-      next.status = 'unknown'; save(); return next;
+      next.status = 'unknown'; await save(); return next;
     }
     let reason: string | undefined;
     try { reason = await io.validate(step); } catch (error) {
       step.status = 'failed'; step.error = error instanceof Error ? error.message : '写入前检查失败';
-      next.status = 'failed'; next.error = step.error; save(); return next;
+      next.status = 'failed'; next.error = step.error; await save(); return next;
     }
     if (!io.current()) return next;
-    if (reason) { step.status = 'review'; next.status = 'review'; next.error = reason; save(); return next; }
+    if (reason) { step.status = 'review'; next.status = 'review'; next.error = reason; await save(); return next; }
     step.status = 'writing'; step.error = undefined; next.status = 'writing'; next.error = undefined;
     // Persistence is required before sending a write, not a debounced best effort.
-    save();
+    await save();
+    if (!io.current()) return next;
     let result: FeishuBatchResult;
     try { result = await io.write(structuredClone(step)); } catch {
       result = { clientId: next.id, status: 'failed', outcomeCertain: false, error: '响应中断，结果待核实。' };
     }
     if (!io.current()) return next;
     if (result.status === 'success' && result.recordId) {
-      step.recordId = result.recordId; step.status = 'success'; save();
-      io.applied(structuredClone(step), structuredClone(next));
+      step.recordId = result.recordId; step.status = 'success'; await save();
+      await io.applied(structuredClone(step), structuredClone(next));
     } else {
       step.status = result.outcomeCertain === true ? 'failed' : 'unknown';
       step.error = result.error || '飞书未返回明确写入结果。';
-      next.status = step.status; next.error = step.error; save(); return next;
+      next.status = step.status; next.error = step.error; await save(); return next;
     }
   }
-  next.status = 'success'; next.error = undefined; save(); return next;
+  next.status = 'success'; next.error = undefined; await save(); return next;
 }
 
 type TaskEntry = { clientId: string; task: ProspectWriteTask };
 type BatchIo = {
   current: (task: ProspectWriteTask) => boolean;
-  save: (id: string, task: ProspectWriteTask) => void;
+  save: (id: string, task: ProspectWriteTask) => void | Promise<void>;
   validate: (step: ProspectWriteStep, task: ProspectWriteTask) => Promise<string | undefined>;
   write: (step: ProspectWriteStep) => Promise<FeishuBatchResult[]>;
-  applied: (id: string, step: ProspectWriteStep, task: ProspectWriteTask) => void;
+  applied: (id: string, step: ProspectWriteStep, task: ProspectWriteTask) => void | Promise<void>;
 };
 
 /** Batch each dependency wave. Persist the immutable envelope before submitting it. */
@@ -125,23 +126,23 @@ export async function executeProspectWriteTaskBatch(entries: TaskEntry[], io: Ba
         const step = entry.task.steps.find((item) => item.status !== 'success');
         if (!step) {
           entry.task.status = 'success'; entry.task.error = undefined; entry.task.progress = undefined;
-          io.save(entry.clientId, entry.task); stopped.add(entry.clientId); return;
+          await io.save(entry.clientId, entry.task); stopped.add(entry.clientId); return;
         }
         if (['writing', 'unknown'].includes(step.status)) {
-          entry.task.status = 'unknown'; io.save(entry.clientId, entry.task); stopped.add(entry.clientId); return;
+          entry.task.status = 'unknown'; await io.save(entry.clientId, entry.task); stopped.add(entry.clientId); return;
         }
         try {
           const reason = await io.validate(step, entry.task);
           if (!io.current(entry.task)) return;
           if (reason) {
             step.status = 'review'; entry.task.status = 'review'; entry.task.error = reason;
-            io.save(entry.clientId, entry.task); stopped.add(entry.clientId); return;
+            await io.save(entry.clientId, entry.task); stopped.add(entry.clientId); return;
           }
           ready.push({ ...entry, step });
         } catch (error) {
           step.status = 'failed'; entry.task.status = 'failed';
           entry.task.error = error instanceof Error ? error.message : '写入前检查失败。';
-          io.save(entry.clientId, entry.task); stopped.add(entry.clientId);
+          await io.save(entry.clientId, entry.task); stopped.add(entry.clientId);
         }
       }));
     }
@@ -154,7 +155,7 @@ export async function executeProspectWriteTaskBatch(entries: TaskEntry[], io: Ba
         if (updateTargets.has(target)) {
           entry.step.status = 'review'; entry.task.status = 'review';
           entry.task.error = '本批次另一个任务也在更新同一资源记录，请核对最新邮箱后继续。';
-          io.save(entry.clientId, entry.task); stopped.add(entry.clientId); continue;
+          await io.save(entry.clientId, entry.task); stopped.add(entry.clientId); continue;
         }
         updateTargets.add(target);
       }
@@ -177,9 +178,10 @@ export async function executeProspectWriteTaskBatch(entries: TaskEntry[], io: Ba
           entry.task.progress = entry.step.key === 'resource' ? '正在创建资源库记录'
             : entry.step.key === 'development' ? '正在创建本轮开发记录'
             : entry.step.key === 'email' ? '正在补写资源库邮箱' : '正在同步邀约阶段';
-          io.save(entry.clientId, entry.task);
+          await io.save(entry.clientId, entry.task);
         }
         let results: FeishuBatchResult[];
+        if (!chunk.every(entry => io.current(entry.task))) continue;
         try { results = await io.write(chunk[0].step); }
         catch { results = []; }
         for (const entry of chunk) {
@@ -187,13 +189,13 @@ export async function executeProspectWriteTaskBatch(entries: TaskEntry[], io: Ba
           const result = results.find((item) => item.clientId === entry.clientId);
           if (result?.status === 'success' && result.recordId) {
             entry.step.recordId = result.recordId; entry.step.status = 'success';
-            io.save(entry.clientId, entry.task);
-            io.applied(entry.clientId, entry.step, entry.task);
+            await io.save(entry.clientId, entry.task);
+            await io.applied(entry.clientId, entry.step, entry.task);
           } else {
             entry.step.status = result?.outcomeCertain === true ? 'failed' : 'unknown';
             entry.step.error = result?.error || '响应中断，写入结果待核实。';
             entry.task.status = entry.step.status; entry.task.error = entry.step.error;
-            io.save(entry.clientId, entry.task); stopped.add(entry.clientId);
+            await io.save(entry.clientId, entry.task); stopped.add(entry.clientId);
           }
         }
       }

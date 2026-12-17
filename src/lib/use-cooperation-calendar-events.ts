@@ -86,6 +86,7 @@ export function useCooperationCalendarEvents({
   );
 
   useEffect(() => {
+    if (!active) return;
     if (!baseProjects.length) {
       setAvatarByProjectId((current) => Object.keys(current).length ? {} : current);
       return;
@@ -125,7 +126,7 @@ export function useCooperationCalendarEvents({
 
     void enrichAvatars();
     return () => { cancelled = true; };
-  }, [baseProjects, regionCode, relevanceLanguage]);
+  }, [active, baseProjects, regionCode, relevanceLanguage]);
 
   const projects = useMemo(
     () => baseProjects.map((project) => ({

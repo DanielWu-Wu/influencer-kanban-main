@@ -187,24 +187,28 @@ export function DelayedEmailProvider({ children }: { children: ReactNode }) {
       ? { ...task, status: 'editing', targetAt: Date.now(), hidden: true } : task));
   }, []);
 
+  const countingDown = tasks.some(task => task.status === 'countdown');
+  const hasPendingTask = countingDown || tasks.some(task => task.status === 'sending');
   useEffect(() => {
+    if (!countingDown) return;
     const intervalId = window.setInterval(() => {
       const now = Date.now();
-      setTasks((current) => current.map((task) => {
-        if (task.status !== 'countdown') return task;
-        return {
-          ...task,
-          remainingSeconds: Math.max(0, Math.ceil((task.targetAt - now) / 1000)),
-        };
-      }));
+      setTasks(current => {
+        let next: typeof current | undefined;
+        current.forEach((task, index) => {
+          if (task.status !== 'countdown') return;
+          const remainingSeconds = Math.max(0, Math.ceil((task.targetAt - now) / 1000));
+          if (remainingSeconds === task.remainingSeconds) return;
+          next ??= current.slice();
+          next[index] = { ...task, remainingSeconds };
+        });
+        return next ?? current;
+      });
     }, 200);
     return () => window.clearInterval(intervalId);
-  }, []);
+  }, [countingDown]);
 
   useEffect(() => {
-    const hasPendingTask = tasks.some(
-      (task) => task.status === 'countdown' || task.status === 'sending',
-    );
     if (!hasPendingTask) return;
 
     const protectPendingSend = (event: BeforeUnloadEvent) => {
@@ -213,7 +217,7 @@ export function DelayedEmailProvider({ children }: { children: ReactNode }) {
     };
     window.addEventListener('beforeunload', protectPendingSend);
     return () => window.removeEventListener('beforeunload', protectPendingSend);
-  }, [tasks]);
+  }, [hasPendingTask]);
 
   useEffect(() => () => {
     pendingRef.current.forEach((pending) => {

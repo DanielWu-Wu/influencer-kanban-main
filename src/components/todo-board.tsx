@@ -4,6 +4,7 @@ import { useState } from 'react';
 import { TodoItem, TodoPriority } from '@/lib/types';
 import { Button } from '@/components/ui/button';
 import { ProjectReminderLink } from '@/components/project-reminder-link';
+import { MailReminderActions } from '@/components/mail-reminder';
 import { TodoTimePicker } from '@/components/todo-time-picker';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
@@ -31,6 +32,7 @@ interface TodoBoardProps {
   onToggle: (id: string) => void;
   onDelete: (id: string) => void;
   onOpenProjectReminder?: (todo: TodoItem) => void;
+  onOpenMailReminder?: (todo: TodoItem) => void;
   gmailItems: DailyGmailTodo[];
   gmailLoading: boolean;
   gmailRefreshing: boolean;
@@ -140,6 +142,7 @@ export function TodoBoard({
   onToggle,
   onDelete,
   onOpenProjectReminder,
+  onOpenMailReminder,
   gmailItems,
   gmailLoading,
   gmailRefreshing,
@@ -286,17 +289,17 @@ export function TodoBoard({
           </button>
           <div className="min-w-0 flex-1">
             <p className="truncate text-xs line-through">{entry.todo.title}</p>
-            <ProjectReminderLink todo={entry.todo} onOpen={onOpenProjectReminder} />
+            {entry.todo.mailReminder ? <MailReminderActions todo={entry.todo} onOpen={onOpenMailReminder} /> : <ProjectReminderLink todo={entry.todo} onOpen={onOpenProjectReminder} />}
           </div>
           {showCompletedDate && entry.todo.completedAt && (
             <span className="shrink-0 text-[10px]">{new Date(entry.todo.completedAt).toLocaleDateString('zh-CN', { month: 'short', day: 'numeric' })}</span>
           )}
-          <button type="button" onClick={() => openEditDialog(entry.todo)} className="text-muted-foreground opacity-0 hover:text-blue-500 group-hover:opacity-100 group-focus-within:opacity-100" aria-label={`编辑“${entry.todo.title}”`} title="编辑任务">
+          {!entry.todo.mailReminder && <><button type="button" onClick={() => openEditDialog(entry.todo)} className="text-muted-foreground opacity-0 hover:text-blue-500 group-hover:opacity-100 group-focus-within:opacity-100" aria-label={`编辑“${entry.todo.title}”`} title="编辑任务">
             <Pencil className="h-3.5 w-3.5" />
           </button>
           <button type="button" onClick={() => onDelete(entry.todo.id)} className="text-muted-foreground opacity-0 hover:text-red-500 group-hover:opacity-100 group-focus-within:opacity-100" aria-label={`删除“${entry.todo.title}”`} title="删除任务">
             <Trash2 className="h-3.5 w-3.5" />
-          </button>
+          </button></>}
         </div>
       ) : (
         <div key={entry.key} className="flex min-h-11 items-center gap-3 border-b border-border/45 px-3 py-1.5 text-muted-foreground last:border-b-0 hover:bg-accent/30">
@@ -434,6 +437,7 @@ export function TodoBoard({
             {pendingItems.map((entry) => entry.kind === 'manual' ? (
               <article
                 key={entry.key}
+                data-mail-reminder={entry.todo.mailReminder ? 'true' : undefined}
                 className={`group relative flex min-h-[58px] items-center gap-3 border-b border-border/55 px-3 py-2 transition-colors duration-150 ease-out last:border-b-0 hover:bg-accent/35 motion-reduce:transition-none ${entry.todo.dueDate && isOverdue(entry.todo.dueDate, entry.todo.dueTime) ? 'bg-red-50/30' : ''}`}
               >
                 <span className={`absolute inset-y-2 left-0 w-[3px] rounded-r-full ${entry.todo.priority === 'urgent' || (entry.todo.dueDate && isOverdue(entry.todo.dueDate, entry.todo.dueTime)) ? 'bg-red-500' : 'bg-violet-400'}`} />
@@ -446,8 +450,9 @@ export function TodoBoard({
                 <div className="min-w-0 flex-1">
                   <div className="flex min-w-0 items-center gap-2">
                     <p className="max-w-[320px] truncate text-[13px] font-semibold text-foreground">{entry.todo.title}</p>
-                    <span className="shrink-0 rounded-md border border-violet-100 bg-violet-50 px-1.5 py-0.5 text-[9px] font-medium text-violet-600">{entry.todo.projectReminder ? '项目提醒' : '手动'}</span>
-                    {entry.todo.tags.filter(tag => !entry.todo.projectReminder || tag !== '项目提醒').map((tag) => <Badge key={tag} variant="secondary" className="h-5 max-w-32 shrink truncate px-1.5 text-[9px]">{tag}</Badge>)}
+                    <span className="shrink-0 rounded-md border border-violet-100 bg-violet-50 px-1.5 py-0.5 text-[9px] font-medium text-violet-600">{entry.todo.mailReminder ? '邮件跟进' : entry.todo.projectReminder ? '项目提醒' : '手动'}</span>
+                    {entry.todo.mailReminder && <Badge variant="secondary" className="h-5 shrink-0 px-1.5 text-[9px]">{entry.todo.mailReminder.provider === 'gmail' ? 'Gmail' : '腾讯邮箱'}</Badge>}
+                    {entry.todo.tags.filter(tag => (!entry.todo.projectReminder || tag !== '项目提醒') && (!entry.todo.mailReminder || tag !== '邮件跟进')).map((tag) => <Badge key={tag} variant="secondary" className="h-5 max-w-32 shrink truncate px-1.5 text-[9px]">{tag}</Badge>)}
                   </div>
                   <p className="mt-1 truncate text-[11px] text-muted-foreground">{entry.todo.description || '未填写任务说明'}</p>
                 </div>
@@ -461,7 +466,7 @@ export function TodoBoard({
                     </span>
                   )}
                 </div>
-                <div className="flex shrink-0 items-center opacity-45 transition-opacity duration-150 ease-out group-hover:opacity-100 group-focus-within:opacity-100 motion-reduce:transition-none">
+                {entry.todo.mailReminder ? <MailReminderActions todo={entry.todo} onOpen={onOpenMailReminder} onToggle={onToggle} /> : <div className="flex shrink-0 items-center opacity-45 transition-opacity duration-150 ease-out group-hover:opacity-100 group-focus-within:opacity-100 motion-reduce:transition-none">
                   <ProjectReminderLink todo={entry.todo} onOpen={onOpenProjectReminder} />
                   <button type="button" onClick={() => openEditDialog(entry.todo)} className="light-control flex h-7 w-7 items-center justify-center rounded-md text-blue-600 hover:bg-blue-50" aria-label={`编辑“${entry.todo.title}”`} title="编辑任务">
                     <Pencil className="h-3.5 w-3.5" />
@@ -469,7 +474,7 @@ export function TodoBoard({
                   <button type="button" onClick={() => onDelete(entry.todo.id)} className="flex h-7 w-7 items-center justify-center rounded-md text-slate-400 hover:bg-red-50 hover:text-red-500" aria-label={`删除“${entry.todo.title}”`} title="删除任务">
                     <Trash2 className="h-3.5 w-3.5" />
                   </button>
-                </div>
+                </div>}
               </article>
             ) : (
               <article key={entry.key} className="group relative flex min-h-[58px] items-center gap-3 border-b border-border/55 px-3 py-2 transition-colors duration-150 ease-out last:border-b-0 hover:bg-blue-50/35 motion-reduce:transition-none">

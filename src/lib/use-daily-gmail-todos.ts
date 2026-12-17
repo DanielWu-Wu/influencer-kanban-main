@@ -177,18 +177,21 @@ export function useDailyGmailTodos(settings: AppSettings, active = true) {
   const completionCacheRef = useRef(
     (accountData[USER_DATA_KEYS.DAILY_GMAIL_COMPLETIONS] || {}) as Record<string, string>,
   );
+  const legacyData = accountData[USER_DATA_KEYS.DAILY_GMAIL_TASKS];
   const legacyTaskCache = useMemo(
-    () => (accountData[USER_DATA_KEYS.DAILY_GMAIL_TASKS] || {}) as Record<string, StoredDailyGmailTask>,
-    [accountData],
+    () => (legacyData || {}) as Record<string, StoredDailyGmailTask>,
+    [legacyData],
   );
+  const versionedData = accountData[USER_DATA_KEYS.DAILY_MAIL_TASKS_V3];
   const versionedTaskCache = useMemo(
-    () => (accountData[USER_DATA_KEYS.DAILY_MAIL_TASKS_V3] || {}) as Record<string, StoredDailyGmailTask>,
-    [accountData],
+    () => (versionedData || {}) as Record<string, StoredDailyGmailTask>,
+    [versionedData],
   );
-  const taskCacheRef = useRef(normalizeDailyMailTaskCache({
+  const [initialTasks] = useState(() => normalizeDailyMailTaskCache({
     ...legacyTaskCache,
     ...versionedTaskCache,
   }));
+  const taskCacheRef = useRef(initialTasks);
   const cacheMigrationCompletedRef = useRef(false);
   const loadScope = [
     auth?.isConnected ? auth.email?.trim().toLowerCase() : 'gmail-disconnected',
@@ -686,10 +689,7 @@ export function useDailyGmailTodos(settings: AppSettings, active = true) {
     if (cacheMigrationCompletedRef.current) return;
     cacheMigrationCompletedRef.current = true;
 
-    const normalized = normalizeDailyMailTaskCache({
-      ...legacyTaskCache,
-      ...versionedTaskCache,
-    });
+    const normalized = initialTasks;
     const legacyCompatible = buildLegacyCompatibleGmailTaskCache(normalized);
     taskCacheRef.current = normalized;
 
@@ -699,7 +699,24 @@ export function useDailyGmailTodos(settings: AppSettings, active = true) {
     if (JSON.stringify(legacyTaskCache) !== JSON.stringify(legacyCompatible)) {
       saveAccountData(USER_DATA_KEYS.DAILY_GMAIL_TASKS, legacyCompatible);
     }
-  }, [legacyTaskCache, saveAccountData, versionedTaskCache]);
+  }, [initialTasks, legacyTaskCache, saveAccountData, versionedTaskCache]);
+
+  // A conditional cloud save can merge a completion made on another device.
+  // Keep subsequent mailbox refreshes from re-saving the stale in-memory copy.
+  useEffect(() => {
+    if (!cacheMigrationCompletedRef.current || versionedTaskCache === taskCacheRef.current
+      || !versionedData) return;
+    taskCacheRef.current = versionedTaskCache;
+    setItems(current => {
+      const shown = new Map(current.map(item => [dailyTaskKey(item), item]));
+      return taskCacheToItems(versionedTaskCache).map(item => {
+        const previous = shown.get(dailyTaskKey(item));
+        return previous && previous.messageId === item.messageId
+          ? { ...item, snippet: previous.snippet, body: previous.body, summaryPending: previous.summaryPending }
+          : item;
+      });
+    });
+  }, [versionedData, versionedTaskCache]);
 
   useEffect(() => {
     if (!active) {

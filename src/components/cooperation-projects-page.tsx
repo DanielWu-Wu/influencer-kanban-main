@@ -1122,6 +1122,7 @@ export function CooperationProjectsPage({
   );
 
   useEffect(() => {
+    if (!active) return;
     if (!baseProjects.length) {
       setAvatarByProjectId({});
       return;
@@ -1153,7 +1154,7 @@ export function CooperationProjectsPage({
 
     void enrichAvatars();
     return () => { cancelled = true; };
-  }, [baseProjects]);
+  }, [active, baseProjects]);
 
   const projects = useMemo(
     () => baseProjects.map((project) => ({

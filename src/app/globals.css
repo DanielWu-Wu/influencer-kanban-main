@@ -1,6 +1,27 @@
 @import 'tailwindcss' source('../');
 @import 'tw-animate-css';
 
+/* Only the new mail reminder controls; existing cooperation project UI is unchanged. */
+[data-mail-reminder='true'] { flex-wrap: wrap; }
+[data-mail-reminder='true'] > .mail-reminder-actions { margin-left: auto; }
+.mail-reminder-actions { max-width: 100%; }
+.mail-reminder-dialog [data-slot='button'] {
+  transition-property: color, background-color, border-color;
+  transition-duration: 100ms;
+  transition-timing-function: ease-out;
+  scale: none;
+  translate: none;
+  box-shadow: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .mail-reminder-dialog [data-slot='button'] { transition: none; }
+}
+@media (max-width: 767px) {
+  [data-mail-reminder='true'] > .mail-reminder-actions { flex-basis: 100%; }
+  .mail-reminder-dialog input, .mail-reminder-dialog textarea { font-size: 16px; }
+  .mail-reminder-dialog [data-slot='dialog-footer'] { flex-direction: row; justify-content: flex-end; }
+}
+
 @theme inline {
   --color-background: var(--background);
   --color-foreground: var(--foreground);

@@ -12,7 +12,7 @@ function harness(harnessOptions = {}) {
   let cursor = 0;
   let effects = [];
   let account = { userId: 'a', status: 'active', isAdmin: false };
-  let cloud = { email_templates: [{ id: 'personal' }], todos: ['existing'] };
+  let cloud = { email_templates: [{ id: 'personal' }], todos: [{ id: 'existing' }] };
   let fail = false;
   const writes = [];
   const errors = [];
@@ -48,18 +48,17 @@ function harness(harnessOptions = {}) {
   };
   const sandboxModule = { exports: {} };
   const source = fs.readFileSync(require.resolve('../src/components/user-data-provider.tsx'), 'utf8');
-  vm.runInNewContext(ts.transpileModule(source, { compilerOptions: {
-    module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX,
-  } }).outputText, {
+  const sandbox = {
+    AbortSignal, crypto, setTimeout: (fn, ms) => setTimeout(fn, ms).unref(), clearTimeout,
+    Error, DOMException, Promise,
     module: sandboxModule, exports: sandboxModule.exports,
     require(name) {
       if (name === 'react') return react;
       if (name === 'react/jsx-runtime') return { jsx: (type, props) => ({ type, props }), jsxs: (type, props) => ({ type, props }) };
       if (name.includes('auth-provider')) return { useAuth: () => ({ account, ensureSession }) };
-      if (name.includes('account-data-keys')) return { USER_DATA_KEYS: {
-        TODOS: 'todos',
-        EMAIL_GENERATION_TASKS: 'email_generation_tasks',
-      } };
+      if (name.includes('account-data-keys')) return require('../src/lib/account-data-keys');
+      if (name.includes('collection-sync')) return syncModule.exports;
+      if (name.includes('workspace-db')) return { transaction: async () => { throw new Error('test storage fallback'); } };
       if (name.includes('session-recovery')) return { runSafeRequestWithSessionRecovery: (_, request) => request() };
       if (name === 'sonner') return { toast: {
         error: message => errors.push(message),
@@ -88,6 +87,7 @@ function harness(harnessOptions = {}) {
       },
     },
     fetch: async (_, requestOptions = {}) => {
+      if (harnessOptions.readSection && !requestOptions.method) return harnessOptions.readSection(_);
       if (requestOptions.keepalive && Buffer.byteLength(requestOptions.body || '') > 65536) {
         throw new TypeError('Failed to fetch');
       }
@@ -97,18 +97,29 @@ function harness(harnessOptions = {}) {
         status: fail ? 400 : 200,
         json: async () => ({
           success: !fail,
+          updatedAt: '2026-09-23T09:00:00.000Z',
           data: cloud,
           error: 'mock failure',
           meta: { updatedAtByKey: harnessOptions.updatedAtByKey || {} },
         }),
       };
     },
-  });
+  };
+  sandbox.localStorage = sandbox.window.localStorage;
+  const syncModule = { exports: {} };
+  function run(code, target) {
+    vm.runInNewContext(ts.transpileModule(code, { compilerOptions: {
+      module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022,
+    } }).outputText, { ...sandbox, module: target, exports: target.exports });
+  }
+  run(fs.readFileSync(require.resolve('../src/lib/collection-sync.ts'), 'utf8'), syncModule);
+  run(source, sandboxModule);
   return {
     render() { cursor = 0; return sandboxModule.exports.UserDataProvider({ children: null }); },
+    warning() { return this.render().props.children?.[1]?.props.children[0].props.children; },
     flush() { const pending = effects; effects = []; pending.forEach(fn => fn()); },
-    async settle() { for (let i = 0; i < 20; i++) await Promise.resolve(); },
-    switchAccount() { account = { ...account, userId: 'b' }; cloud = { todos: ['b'] }; },
+    async settle() { for (let i = 0; i < 90; i++) await Promise.resolve(); },
+    switchAccount() { account = { ...account, userId: 'b' }; cloud = { todos: [{ id: 'b' }] }; },
     fail() { fail = true; }, writes, errors, warnings,
     recover() { fail = false; },
     online() { windowListeners.get('online')?.(); },
@@ -121,14 +132,40 @@ test('hydration followed by child saves preserves personal templates and sequent
   h.render(); h.flush(); await h.settle();
   const store = h.render().props.value;
   store.save('email_generation_tasks', ['interrupted']);
-  store.update('todos', items => [...items, 'new']);
+  store.update('todos', items => [...items, { id: 'new' }]);
   h.flush(); await h.settle();
   const result = h.render().props.value.data;
   assert.equal(result.email_templates[0].id, 'personal');
-  assert.equal(result.todos.join(','), 'existing,new');
+  assert.equal(result.todos.map(t => t.id).join(','), 'existing,new');
   assert.equal(result.email_generation_tasks[0], 'interrupted');
   assert.equal(h.writes.length, 2);
   assert.ok(h.writes.every(write => write.key !== 'email_templates'));
+});
+
+test('deferred mail loads once, retries on failure and never replaces newer edits', async () => {
+  const reads = [];
+  const h = harness({ readSection: async url => {
+    reads.push(url);
+    const startup = url.endsWith('startup');
+    const data = startup ? { todos: [{ id: 'first' }] } : { gmail_drafts: [{ id: 'saved' }], todos: [] };
+    return { ok: reads.length !== 2, json: async () => ({ success: true, data, ownerId: 'a' }) };
+  } });
+  h.render(); h.flush(); await h.settle();
+  const store = h.render().props.value;
+  assert.deepEqual(reads, ['/api/user-data?section=startup']);
+  assert.equal(store.data.gmail_drafts, undefined);
+  await assert.rejects(store.loadSection('mail'));
+  const first = store.loadSection('mail');
+  assert.equal(store.loadSection('mail'), first);
+  store.update('todos', tasks => [...tasks, { id: 'added' }]);
+  await first; await h.settle();
+  const current = h.render().props.value;
+  assert.equal(current.data.gmail_drafts[0].id, 'saved');
+  assert.equal(current.data.todos.length, 2);
+  await current.loadSection('mail');
+  assert.equal(reads.length, 3);
+  h.switchAccount(); h.render(); h.flush(); await h.settle();
+  assert.equal(h.render().props.value, undefined);
 });
 
 test('account replacement clears the previous merge source', async () => {
@@ -139,7 +176,7 @@ test('account replacement clears the previous merge source', async () => {
   h.flush(); await h.settle();
   const data = h.render().props.value.data;
   assert.equal(data.email_templates, undefined);
-  assert.equal(data.todos[0], 'b');
+  assert.equal(data.todos[0].id, 'b');
 });
 
 test('failed saves still report an error without removing unrelated templates', async () => {
@@ -147,7 +184,7 @@ test('failed saves still report an error without removing unrelated templates', 
   h.render(); h.flush(); await h.settle();
   const store = h.render().props.value;
   h.fail(); store.save('todos', []); h.flush(); await h.settle();
-  assert.equal(h.errors[0], '任务暂未同步云端，系统会在网络恢复后自动重试。');
+  assert.equal(h.warning(), '任务暂未同步云端，系统会在网络恢复后自动重试。');
   assert.equal(h.render().props.value.data.email_templates[0].id, 'personal');
 });
 
@@ -176,31 +213,100 @@ test('failed todo saves remain queued locally and retry silently when the networ
   const h = harness();
   h.render(); h.flush(); await h.settle();
   h.fail();
-  h.render().props.value.update('todos', items => [...items, 'offline']);
+  h.render().props.value.update('todos', items => [...items, { id: 'offline' }]);
   h.flush(); await h.settle();
-  assert.equal(Array.from(h.storage.keys()).some(key => key.includes('todo-cloud-outbox')), true);
+  assert.equal(Array.from(h.storage.keys()).some(key => key.includes('kol-pending:a:')), true);
   assert.equal(h.writes.length, 1);
 
   h.recover();
   h.online();
   await h.settle();
   assert.equal(h.writes.length, 2);
-  assert.equal(Array.from(h.storage.keys()).some(key => key.includes('todo-cloud-outbox')), false);
-  assert.equal(h.errors.length, 1);
+  assert.equal(Array.from(h.storage.keys()).some(key => key.includes('kol-pending:a:')), false);
+  assert.equal(h.warning(), undefined);
 });
 
 test('a newer pending todo snapshot survives reload and is uploaded before it is cleared', async () => {
   const pending = {
     id: 'pending-1',
     queuedAt: '2026-09-22T10:00:00.000Z',
-    data: ['existing', 'pending'],
+    data: [{ id: 'existing' }, { id: 'pending' }],
   };
   const h = harness({
     storageEntries: [['influencer-board-todo-cloud-outbox-v1:a', JSON.stringify(pending)]],
     updatedAtByKey: { todos: '2026-09-22T09:00:00.000Z' },
   });
   h.render(); h.flush(); await h.settle();
-  assert.equal(h.render().props.value.data.todos.join(','), 'existing,pending');
-  assert.deepEqual(h.writes[0], { key: 'todos', data: ['existing', 'pending'] });
+  assert.equal(h.render().props.value.data.todos.map(t => t.id).join(','), 'existing,pending');
+  assert.deepEqual(h.writes[0], { key: 'todos', data: pending.data, ownerId: 'a', baseUpdatedAt: '2026-09-22T09:00:00.000Z' });
   assert.equal(h.storage.has('influencer-board-todo-cloud-outbox-v1:a'), false);
+});
+
+test('an older legacy snapshot cannot silently restore a removed todo', async () => {
+  const pending = { id: 'old', queuedAt: '2026-09-20T10:00:00Z', data: [{ id: 'removed' }] };
+  const h = harness({
+    storageEntries: [['influencer-board-todo-cloud-outbox-v1:a', JSON.stringify(pending)]],
+    updatedAtByKey: { todos: '2026-09-22T09:00:00Z' },
+  });
+  h.render(); h.flush(); await h.settle();
+  assert.match(h.warning(), /核对后选择/);
+  assert.equal(h.writes.length, 0);
+});
+
+test('user-data PUT rejects stale versions and other accounts without overwriting current data', async () => {
+  const target = { exports: {} };
+  let row;
+  const account = { user: { id: 'owner' }, supabase: {
+    from(table) {
+      assert.equal(table, 'user_data');
+      const match = {};
+      let insert, update;
+      return {
+        insert(payload) { insert = payload; return this; },
+        update(payload) { update = payload; return this; },
+        select() { return this; },
+        eq(k, v) { match[k] = v; return this; },
+        async maybeSingle() {
+          if (insert) {
+            if (row) return { error: { code: '23505' } };
+            row = insert;
+          } else {
+            assert.equal(match.user_id, 'owner');
+            assert.equal(match.data_key, 'todos');
+            if (update && match.updated_at !== row.updated_at) return { data: null };
+            if (update) row = { ...row, ...update };
+          }
+          return { data: row };
+        },
+      };
+    },
+  } };
+  const source = fs.readFileSync(require.resolve('../src/app/api/user-data/route.ts'), 'utf8');
+  vm.runInNewContext(ts.transpileModule(source, { compilerOptions: {
+    module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022,
+  } }).outputText, {
+    module: target, exports: target.exports,
+    require(name) {
+      if (name === 'next/server') return { NextResponse: { json: (body, init) => ({ status: init?.status || 200, body }) } };
+      if (name.includes('account-data-keys')) return require('../src/lib/account-data-keys');
+      if (name.includes('supabase/server')) return { getRequestUser: async () => account };
+      throw new Error(name);
+    },
+  });
+  const put = (baseUpdatedAt, id, ownerId = 'owner') => target.exports.PUT({
+    json: async () => ({ key: 'todos', ownerId, baseUpdatedAt, data: [{ id }] }),
+  });
+  assert.equal((await put(null, 'other', 'other')).status, 403);
+  assert.equal((await put(undefined, 'legacy')).status, 400);
+  const first = await put(null, 'first');
+  assert.equal(first.status, 200);
+  assert.equal((await put(null, 'duplicate')).status, 409);
+  const current = await put(first.body.updatedAt, 'current');
+  assert.equal(current.status, 200);
+  assert.notEqual(first.body.updatedAt, current.body.updatedAt);
+  const stale = await put(first.body.updatedAt, 'stale');
+  assert.equal(stale.status, 409);
+  assert.equal(stale.body.data[0].id, 'current');
+  assert.equal(stale.body.updatedAt, current.body.updatedAt);
+  assert.equal(row.data[0].id, 'current');
 });

@@ -8,6 +8,7 @@ import {
 } from '@/lib/cooperation-projects';
 import { Button } from '@/components/ui/button';
 import { ProjectReminderLink } from '@/components/project-reminder-link';
+import { MailReminderActions } from '@/components/mail-reminder';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { Badge } from '@/components/ui/badge';
@@ -41,6 +42,7 @@ interface WorkCalendarProps {
   onRefreshCooperation: () => void;
   onOpenCooperationProject: (projectId: string) => void;
   onOpenProjectReminder?: (todo: TodoItem) => void;
+  onOpenMailReminder?: (todo: TodoItem) => void;
   onToggleTodo?: (id: string) => void;
 }
 
@@ -106,6 +108,7 @@ export function WorkCalendar({
   onRefreshCooperation,
   onOpenCooperationProject,
   onOpenProjectReminder,
+  onOpenMailReminder,
   onToggleTodo,
 }: WorkCalendarProps) {
   const [currentDate, setCurrentDate] = useState(new Date());
@@ -166,7 +169,7 @@ export function WorkCalendar({
   );
   const todosByDate = useMemo(
     () => indexByDate(
-      todos.filter((todo) => (todo.status === 'pending' || Boolean(todo.projectReminder)) && Boolean(todo.dueDate)),
+      todos.filter((todo) => (todo.status === 'pending' || Boolean(todo.projectReminder) || Boolean(todo.mailReminder)) && Boolean(todo.dueDate)),
       (todo) => todo.dueDate!,
     ),
     [todos],
@@ -485,7 +488,7 @@ export function WorkCalendar({
                   <Clock className="h-3.5 w-3.5" />待办任务
                 </h4>
                 {selectedTodos.map((todo) => (
-                  <div key={todo.id} className="flex items-start gap-3 rounded-lg bg-blue-50 p-3">
+                  <div key={todo.id} className={`flex ${todo.mailReminder ? 'flex-wrap' : ''} items-start gap-3 rounded-lg bg-blue-50 p-3`}>
                     <Clock className="mt-0.5 h-3.5 w-3.5 text-blue-600" />
                     <div className="min-w-0 flex-1">
                       <p className={`text-sm font-medium ${todo.status === 'completed' ? 'line-through text-muted-foreground' : ''}`}>{todo.title}</p>
@@ -494,6 +497,7 @@ export function WorkCalendar({
                     </div>
                     <div className="flex shrink-0 flex-col items-end gap-1">
                       <Badge variant="secondary" className="text-[10px]">{todo.status === 'completed' ? '已完成' : '待完成'}</Badge>
+                      {todo.mailReminder && <MailReminderActions todo={todo} onOpen={onOpenMailReminder ? item => { setShowDayDetails(false); onOpenMailReminder(item); } : undefined} onToggle={onToggleTodo} />}
                       <ProjectReminderLink todo={todo} onOpen={onOpenProjectReminder ? item => { setShowDayDetails(false); onOpenProjectReminder(item); } : undefined} />
                       {todo.projectReminder && onToggleTodo && <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => onToggleTodo(todo.id)}>{todo.status === 'completed' ? '恢复待办' : '标记完成'}</Button>}
                     </div>

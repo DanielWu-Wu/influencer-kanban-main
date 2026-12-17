@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { USER_DATA_KEYS, type UserDataKey } from '@/lib/account-data-keys';
+import { USER_DATA_KEYS, VERSIONED_COLLECTIONS, type UserDataKey } from '@/lib/account-data-keys';
 import { getRequestAdmin } from '@/lib/supabase/server';
 import { getUserSecret, setUserSecret } from '@/lib/user-private-storage';
 
@@ -111,8 +111,12 @@ export async function POST(request: NextRequest) {
         data: parseLegacyUserData(legacyKey, allowedLegacy[legacyKey]),
         updated_at: now,
       }));
-    if (rows.length) {
-      const { error: rowsError } = await userClient.from('user_data').upsert(rows);
+    // A browser carrying a pre-account snapshot must not reset a newer task list.
+    // The complete legacy snapshot remains in the private migration backup.
+    for (const guarded of [true, false]) {
+      const part = rows.filter(row => VERSIONED_COLLECTIONS.has(row.data_key) === guarded);
+      if (!part.length) continue;
+      const { error: rowsError } = await userClient.from('user_data').upsert(part, { ignoreDuplicates: guarded });
       if (rowsError) throw rowsError;
     }
 
@@ -217,14 +221,6 @@ export async function POST(request: NextRequest) {
         throw new Error('历史红人开发资料格式异常，原数据已保留，请修复后重试。');
       }
       if (parsed.length) {
-        const { data: existingProspects, error: existingProspectsError } = await userClient
-          .from('creator_prospects')
-          .select('id,updated_at')
-          .eq('user_id', currentAdmin.user.id);
-        if (existingProspectsError) throw existingProspectsError;
-        const existingUpdatedAt = new Map(
-          (existingProspects || []).map((prospect) => [prospect.id, String(prospect.updated_at || '')]),
-        );
         const prospectRows = parsed
           .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object' && item.id))
           .map((prospect) => ({
@@ -235,13 +231,24 @@ export async function POST(request: NextRequest) {
             updated_at: String(prospect.updatedAt || now),
           }));
         migratedProspectIds.push(...prospectRows.map((prospect) => prospect.id));
-        const newerProspectRows = prospectRows.filter((prospect) => (
-          !existingUpdatedAt.has(prospect.id)
-          || prospect.updated_at > (existingUpdatedAt.get(prospect.id) || '')
-        ));
-        if (newerProspectRows.length) {
-          const { error } = await userClient.from('creator_prospects').upsert(newerProspectRows);
+        for (let start = 0; start < prospectRows.length; start += 40) {
+          const batch = prospectRows.slice(start, start + 40);
+          // An existing removal marker, even one written during import, always wins.
+          const { error } = await userClient.from('creator_prospects').upsert(batch, { onConflict: 'id', ignoreDuplicates: true });
           if (error) throw error;
+          const { data: existing, error: readError } = await userClient.from('creator_prospects')
+            .select('id,updated_at').eq('user_id', currentAdmin.user.id)
+            .in('id', batch.map(row => row.id)).is('data->>deletedAt', null);
+          if (readError) throw readError;
+          for (const saved of existing || []) {
+            const row = batch.find(item => item.id === saved.id);
+            if (!row || !(Date.parse(row.updated_at) > Date.parse(saved.updated_at))) continue;
+            const { error: updateError } = await userClient.from('creator_prospects')
+              .update({ data: row.data, updated_at: row.updated_at })
+              .eq('user_id', currentAdmin.user.id).eq('id', saved.id).eq('updated_at', saved.updated_at)
+              .is('data->>deletedAt', null);
+            if (updateError) throw updateError;
+          }
         }
       }
     }
@@ -287,8 +294,9 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    if (migratedProspectIds.length) {
-      const uniqueIds = Array.from(new Set(migratedProspectIds));
+    const prospectIds = Array.from(new Set(migratedProspectIds));
+    for (let start = 0; start < prospectIds.length; start += 40) {
+      const uniqueIds = prospectIds.slice(start, start + 40);
       const { data: verifiedProspects, error: prospectVerifyError } = await userClient
         .from('creator_prospects')
         .select('id')
