@@ -3,6 +3,7 @@
 import { sharedMailFetch as fetch } from '@/lib/shared-mail-read';
 
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { toast } from 'sonner';
 import { useMobileLayout } from '@/lib/use-mobile-layout';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
@@ -1220,6 +1221,15 @@ export function EmailDetail({
     navigator.clipboard.writeText(text);
   };
 
+  const copyCreatorEmail = async (email: string) => {
+    try {
+      await navigator.clipboard.writeText(email.trim());
+      toast.success('邮箱已复制', { duration: 1600 });
+    } catch {
+      toast.error('复制失败，请选中邮箱地址手动复制');
+    }
+  };
+
   const escapeForwardHeader = (value: string) => value
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
@@ -1505,7 +1515,15 @@ export function EmailDetail({
                   粉丝数：<span className="text-foreground">{creatorProfile.followers}</span>
                 </span>
                 <span className="mobile-mail-profile-extra text-xs text-muted-foreground">
-                  邮箱：<span className="text-foreground">{creatorProfile.email}</span>
+                  邮箱：<button
+                    type="button"
+                    title="点击复制邮箱"
+                    aria-label={`复制邮箱 ${creatorProfile.email}`}
+                    onClick={() => void copyCreatorEmail(creatorProfile.email)}
+                    className="cursor-pointer select-text break-all rounded-sm text-blue-600 underline-offset-2 transition-colors duration-100 ease-out hover:text-blue-700 hover:underline active:text-blue-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 motion-reduce:transition-none"
+                  >
+                    {creatorProfile.email}
+                  </button>
                 </span>
                 <Badge variant="secondary" className="h-5 rounded-md bg-white/80 px-2 text-[11px]">
                   {creatorProfile.collaborationStatus}
